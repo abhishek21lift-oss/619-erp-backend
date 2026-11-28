@@ -121,6 +121,7 @@ const setCreateSchema = {
     tempo: z.string().max(20).optional().nullable(),
     rest_seconds: z.coerce.number().int().optional().nullable(),
     completed: z.boolean().optional(),
+    set_type: z.enum(['warmup', 'working', 'dropset', 'amrap']).optional(),
     notes: z.string().max(500).optional().nullable(),
     ...cardioSetFields,
   }),
@@ -135,6 +136,7 @@ const setUpdateSchema = {
     tempo: z.string().max(20).optional().nullable(),
     rest_seconds: z.coerce.number().int().optional().nullable(),
     completed: z.boolean().optional(),
+    set_type: z.enum(['warmup', 'working', 'dropset', 'amrap']).optional(),
     notes: z.string().max(500).optional().nullable(),
     ...cardioSetFields,
   }),
@@ -184,14 +186,16 @@ router.get('/workout-log/sessions', auth, wrap(async (req, res) => {
             (SELECT COUNT(*) FROM workout_session_exercises wse WHERE wse.session_id = ws.id) AS exercise_count,
             (SELECT COUNT(*) FROM workout_sets s
                JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
-              WHERE wse.session_id = ws.id AND s.completed = true) AS completed_set_count,
+              WHERE wse.session_id = ws.id AND s.completed = true
+                AND s.set_type <> 'warmup') AS completed_set_count,
             -- Volume for THIS session, so a date range's total is measured
             -- from exactly the rows it returned rather than from volume-summary
             -- buckets whose week may start before the range.
             COALESCE((SELECT SUM(s.weight_kg * s.reps)
                         FROM workout_sets s
                         JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
-                       WHERE wse.session_id = ws.id AND s.completed = true), 0) AS volume
+                       WHERE wse.session_id = ws.id AND s.completed = true
+                         AND s.set_type <> 'warmup'), 0) AS volume
        FROM workout_sessions ws
       WHERE ws.client_id = $1${orgClause}${rangeClause}
       ORDER BY ws.session_date DESC, ws.created_at DESC
@@ -478,6 +482,27 @@ router.post('/workout-log/sessions', auth, requireTrainer, validate(sessionCreat
     }
     throw err;
   }
+  // Snapshot the prescription the session opened on. A trainer-led session
+  // used to have none, so the "Planned" column and completion percentage were
+  // re-resolved from the live plan — editing the plan after the fact rewrote
+  // history, and deleting it erased the planned side entirely.
+  if (!started.session.prescribed) {
+    const programme = await resolveSessionProgramme(started.session, orgIdOf(req));
+    if (programme) {
+      const prescribed = {
+        plan_name: programme.plan_name,
+        current_week: programme.week,
+        day_of_week: programme.day_of_week,
+        exercises: programme.exercises,
+      };
+      await pool.query(
+        'UPDATE workout_sessions SET prescribed = $2::jsonb WHERE id = $1',
+        [started.session.id, JSON.stringify(prescribed)],
+      );
+      started.session.prescribed = prescribed;
+    }
+  }
+
   const rows = [started.session];
   if (started.resumed) {
     return res.status(200).json({ data: rows[0], resumed: true, screening_warnings: warnings });
@@ -525,6 +550,9 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
     if (b[key] !== undefined) { params.push(b[key]); sets.push(`${key} = $${params.length}`); }
   }
   if (!sets.length) return res.status(400).json({ error: { code: 'NO_FIELDS' } });
+  // The first completion wins: a retried Finish is not a second finish, and
+  // the moment the session actually ended is what duration is measured from.
+  if (b.status === 'completed') sets.push('completed_at = COALESCE(completed_at, NOW())');
   sets.push('updated_at = NOW()');
   const scope = tenantScope(req);
 
@@ -678,7 +706,7 @@ router.post('/workout-log/exercises/:sessionExerciseId/sets', auth, requireTrain
   if (b.completed && b.weight_kg != null && b.reps != null) {
     prFlags = await computePrFlags(pool, {
       clientId: ex.client_id, orgId: scope.orgId, exerciseId: ex.exercise_id, exerciseName: ex.exercise_name,
-      weight: b.weight_kg, reps: b.reps, sessionId: ex.session_id,
+      weight: b.weight_kg, reps: b.reps, sessionId: ex.session_id, setType: b.set_type ?? 'working',
     });
   }
 
@@ -690,9 +718,9 @@ router.post('/workout-log/exercises/:sessionExerciseId/sets', auth, requireTrain
        session_exercise_id, set_number, weight_kg, reps, rpe, rir, tempo, rest_seconds, completed, notes,
        duration_seconds, distance, distance_unit, average_speed, speed_unit,
        calories_burned, average_heart_rate, cadence, steps_completed, floors_completed, rounds_completed,
-       is_pr_weight, is_pr_reps, is_pr_volume
+       is_pr_weight, is_pr_reps, is_pr_volume, set_type
      )
-     SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
+     SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25
       WHERE NOT EXISTS (
         SELECT 1 FROM workout_sets
          WHERE session_exercise_id = $1 AND set_number = $2
@@ -703,6 +731,7 @@ router.post('/workout-log/exercises/:sessionExerciseId/sets', auth, requireTrain
       b.tempo || null, b.rest_seconds ?? null, b.completed ?? false, b.notes || null,
       ...CARDIO_SET_COLUMNS.map((key) => b[key] ?? null),
       prFlags.is_pr_weight, prFlags.is_pr_reps, prFlags.is_pr_volume,
+      b.set_type ?? 'working',
     ]
   );
   if (!rows[0]) {
@@ -736,6 +765,7 @@ router.patch('/workout-log/sets/:id', auth, requireTrainer, validate(setUpdateSc
     weight_kg: b.weight_kg !== undefined ? b.weight_kg : existing.weight_kg,
     reps: b.reps !== undefined ? b.reps : existing.reps,
     completed: b.completed !== undefined ? b.completed : existing.completed,
+    set_type: b.set_type !== undefined ? b.set_type : existing.set_type,
   };
 
   let prFlags = { is_pr_weight: existing.is_pr_weight, is_pr_reps: existing.is_pr_reps, is_pr_volume: existing.is_pr_volume };
@@ -743,7 +773,7 @@ router.patch('/workout-log/sets/:id', auth, requireTrainer, validate(setUpdateSc
     prFlags = await computePrFlags(pool, {
       clientId: existing.client_id, orgId: scope.orgId, exerciseId: existing.exercise_id,
       exerciseName: existing.exercise_name, weight: merged.weight_kg, reps: merged.reps, excludeSetId: id,
-      sessionId: existing.session_id,
+      sessionId: existing.session_id, setType: merged.set_type ?? 'working',
     });
   } else {
     // Completed but missing a number, or not completed — either way nothing
@@ -751,7 +781,7 @@ router.patch('/workout-log/sets/:id', auth, requireTrainer, validate(setUpdateSc
     prFlags = { is_pr_weight: false, is_pr_reps: false, is_pr_volume: false };
   }
 
-  const allowed = ['weight_kg', 'reps', 'rpe', 'rir', 'tempo', 'rest_seconds', 'completed', 'notes', ...CARDIO_SET_COLUMNS];
+  const allowed = ['weight_kg', 'reps', 'rpe', 'rir', 'tempo', 'rest_seconds', 'completed', 'set_type', 'notes', ...CARDIO_SET_COLUMNS];
   const sets = [];
   const params = [id];
   for (const key of allowed) {
@@ -953,6 +983,7 @@ router.get('/workout-log/progress', auth, wrap(async (req, res) => {
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
       WHERE ws.client_id = $1 AND ${matchClause} AND s.completed = true
+        AND s.set_type <> 'warmup'
         AND s.weight_kg IS NOT NULL AND s.reps IS NOT NULL ${orgClause}
       ORDER BY ws.session_date ASC`,
     params
@@ -998,7 +1029,9 @@ router.get('/workout-log/volume-summary', auth, wrap(async (req, res) => {
        FROM workout_sets s
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE ws.client_id = $1 AND s.completed = true AND s.weight_kg IS NOT NULL AND s.reps IS NOT NULL ${orgClause}
+      WHERE ws.client_id = $1 AND s.completed = true
+        AND s.set_type <> 'warmup'
+        AND s.weight_kg IS NOT NULL AND s.reps IS NOT NULL ${orgClause}
       GROUP BY period
       ORDER BY period ASC`,
     params
@@ -1072,7 +1105,9 @@ router.get('/workout-log/analytics', auth, wrap(async (req, res) => {
          JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
          JOIN workout_sessions ws ON ws.id = wse.session_id
          LEFT JOIN exercises e ON e.id = wse.exercise_id
-        WHERE ws.client_id = $1 AND s.completed = true AND ws.session_date >= $2::date
+        WHERE ws.client_id = $1 AND s.completed = true
+          AND s.set_type <> 'warmup'
+          AND ws.session_date >= $2::date
           ${orgId ? 'AND ws.organization_id = $3' : ''}
         GROUP BY e.target_muscle`,
       orgId ? [client_id, sinceDate, orgId] : [client_id, sinceDate],
@@ -1085,6 +1120,7 @@ router.get('/workout-log/analytics', auth, wrap(async (req, res) => {
          JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
          JOIN workout_sessions ws ON ws.id = wse.session_id
         WHERE ws.client_id = $1 AND s.completed = true
+          AND s.set_type <> 'warmup'
           AND (s.is_pr_weight OR s.is_pr_reps OR s.is_pr_volume)
           ${orgId ? 'AND ws.organization_id = $2' : ''}
         ORDER BY ws.session_date DESC
@@ -1301,6 +1337,7 @@ router.post('/workout-log/weekly-report',
            JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
            JOIN workout_sessions ws ON ws.id = wse.session_id
           WHERE ws.client_id = $1 AND s.completed = true
+            AND s.set_type <> 'warmup'
             AND ws.session_date BETWEEN $2::date AND $3::date
             AND (s.is_pr_weight OR s.is_pr_reps OR s.is_pr_volume)
             ${orgId ? 'AND ws.organization_id = $4' : ''}`,
@@ -1313,6 +1350,7 @@ router.post('/workout-log/weekly-report',
            JOIN workout_sessions ws ON ws.id = wse.session_id
            LEFT JOIN exercises e ON e.id = wse.exercise_id
           WHERE ws.client_id = $1 AND s.completed = true
+            AND s.set_type <> 'warmup'
             AND ws.session_date BETWEEN $2::date AND $3::date
             ${orgId ? 'AND ws.organization_id = $4' : ''}
           GROUP BY e.target_muscle`,

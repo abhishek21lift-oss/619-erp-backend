@@ -24,6 +24,7 @@
 const pool = require('../../db/pool');
 const { today } = require('../../lib/appTime');
 const logger = require('../../lib/logger');
+const feedback = require('../session-feedback/feedback.service');
 const { computePrFlags, recomputeAssignmentProgress } = require('../pt-os/workout-log.service');
 
 class TrainingInputError extends Error {
@@ -87,6 +88,11 @@ function normaliseWorkout(body = {}) {
       rir: boundedNumber(s?.rir, 0, 10, 'RIR', { integer: true }),
       tempo: text(s?.tempo, 20),
       rest_seconds: boundedNumber(s?.rest_seconds, 0, 3600, 'Rest', { integer: true }),
+      // Warm-up sets are a fact about the set, not a note. Before this the
+      // log had one kind of set, so a logged warm-up counted toward volume,
+      // weekly muscle sets and PRs exactly like a working set.
+      set_type: ['warmup', 'working', 'dropset', 'amrap'].includes(s?.set_type)
+        ? s.set_type : 'working',
       notes: text(s?.notes, 1000),
     })).filter((s) => (s.reps !== null && s.reps > 0)
       || (s.duration_seconds !== null && s.duration_seconds > 0)
@@ -209,6 +215,7 @@ async function summary(sessionId, db = pool) {
                 FROM workout_session_exercises pe
                 JOIN workout_sessions pws ON pws.id = pe.session_id
                 JOIN workout_sets ps ON ps.session_exercise_id = pe.id AND ps.completed IS NOT FALSE
+                                     AND ps.set_type <> 'warmup'
                WHERE pws.client_id = ws.client_id AND pws.organization_id = ws.organization_id
                  AND pws.id <> ws.id
                  AND (pws.session_date, pws.created_at) < (ws.session_date, ws.created_at)
@@ -218,7 +225,7 @@ async function summary(sessionId, db = pool) {
        FROM workout_session_exercises e
        JOIN workout_sessions ws ON ws.id = e.session_id
        JOIN workout_sets s ON s.session_exercise_id = e.id
-      WHERE e.session_id = $1
+      WHERE e.session_id = $1 AND s.set_type <> 'warmup'
       ORDER BY e.sort_order, s.set_number`,
     [sessionId],
   );
@@ -297,6 +304,16 @@ async function writeSessionSets(tx, { clientId, orgId, sessionId, exercises, pre
   );
   const idOf = new Map(known.map((r) => [r.k, r.exercise_id]));
 
+  // The prescription snapshot carries the library id the member was shown.
+  // It is the authoritative match for this session: history only knows what
+  // the member logged before, so the FIRST log of an exercise used to write
+  // exercise_id NULL even though the plan named it.
+  const prescribedIds = new Map(
+    (Array.isArray(prescribed?.exercises) ? prescribed.exercises : [])
+      .filter((x) => x?.exercise_id)
+      .map((x) => [key(x.name), x.exercise_id]),
+  );
+
   // The member's submitted draft is the canonical record of this session.
   // Clear anything already attached — an in-progress session edited before
   // the trainer lock existed, or a retried submit — so the rows below are
@@ -307,7 +324,7 @@ async function writeSessionSets(tx, { clientId, orgId, sessionId, exercises, pre
     : [];
 
   for (const [i, x] of exercises.entries()) {
-    const exerciseId = idOf.get(key(x.name)) ?? null;
+    const exerciseId = prescribedIds.get(key(x.name)) ?? idOf.get(key(x.name)) ?? null;
     // The draft carries the position when the app knows it; otherwise the
     // name is matched against the snapshot. An exercise the member added on
     // the day has no prescribed row, which is a fact, not an error.
@@ -321,19 +338,20 @@ async function writeSessionSets(tx, { clientId, orgId, sessionId, exercises, pre
     );
     for (const [j, s] of x.sets.entries()) {
       const flags = await computePrFlags(tx, {
-        clientId, orgId, exerciseId, exerciseName: x.name, weight: s.weight_kg, reps: s.reps, sessionId,
+        clientId, orgId, exerciseId, exerciseName: x.name, weight: s.weight_kg, reps: s.reps,
+        sessionId, setType: s.set_type,
       });
       await tx.query(
         `INSERT INTO workout_sets (
            session_exercise_id, set_number, weight_kg, reps, duration_seconds, completed,
            is_pr_weight, is_pr_reps, is_pr_volume, distance, distance_unit,
-           rpe, rir, tempo, rest_seconds, notes
+           rpe, rir, tempo, rest_seconds, set_type, notes
          ) VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10,
-                   $11, $12, $13, $14, $15)`,
+                   $11, $12, $13, $14, $15, $16)`,
         [ex[0].id, j + 1, s.weight_kg, s.reps, s.duration_seconds,
           flags.is_pr_weight, flags.is_pr_reps, flags.is_pr_volume,
           s.distance_m ?? null, s.distance_m != null ? 'm' : null,
-          s.rpe, s.rir, s.tempo, s.rest_seconds, s.notes],
+          s.rpe, s.rir, s.tempo, s.rest_seconds, s.set_type, s.notes],
       );
     }
   }
@@ -380,10 +398,10 @@ async function logMyWorkout(clientId, orgId, userId, body, plans = []) {
       `INSERT INTO workout_sessions (
          client_id, trainer_id, workout_assignment_id, session_date, program_name, workout_day,
          duration_minutes, status, source, client_request_id, created_by, organization_id,
-         started_at, submitted_at, review_status, prescribed
+         started_at, submitted_at, completed_at, review_status, prescribed
        ) VALUES ($1, (SELECT trainer_id FROM pt_clients WHERE id = $1 AND organization_id = $2),
                  $3, $4, $5, $6, $7, 'completed', 'member', $8, $9, $2,
-                 NOW() - COALESCE($7, 0) * INTERVAL '1 minute', NOW(), 'pending', $10::jsonb)
+                 NOW() - COALESCE($7, 0) * INTERVAL '1 minute', NOW(), NOW(), 'pending', $10::jsonb)
        ON CONFLICT (client_id, client_request_id) WHERE client_request_id IS NOT NULL DO NOTHING
        RETURNING id`,
       [clientId, orgId, assignmentId, today(), w.programName, w.workoutDay, w.durationMinutes,
@@ -415,6 +433,8 @@ async function logMyWorkout(clientId, orgId, userId, body, plans = []) {
   const result = await summary(sessionId);
   await notifyTrainer(clientId, orgId, result, sessionId).catch((err) =>
     logger.warn({ err: err.message, clientId }, 'member workout: trainer notification failed'));
+  await requestWorkoutFeedback(sessionId).catch((err) =>
+    logger.warn({ err: err.message, clientId }, 'member workout: feedback request failed'));
   return { created: true, summary: result };
 }
 
@@ -475,6 +495,7 @@ async function submitMyWorkout({ clientId, orgId, sessionId, draft }) {
                 $2,
                 GREATEST(1, ROUND(EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, created_at))) / 60)::int)
               ),
+              completed_at = NOW(),
               review_status = 'pending',
               draft = NULL,
               updated_at = NOW()
@@ -499,6 +520,8 @@ async function submitMyWorkout({ clientId, orgId, sessionId, draft }) {
   const result = await summary(sessionId);
   await notifyTrainer(clientId, orgId, result, sessionId).catch((err) =>
     logger.warn({ err: err.message, clientId }, 'member workout: trainer notification failed'));
+  await requestWorkoutFeedback(sessionId).catch((err) =>
+    logger.warn({ err: err.message, clientId }, 'member workout: feedback request failed'));
   return { created: true, session_id: sessionId, summary: result };
 }
 
@@ -523,6 +546,177 @@ async function notifyTrainer(clientId, orgId, s, sessionId = null) {
       WHERE c.id = $1 AND c.organization_id = $2`,
     [clientId, orgId, body, sessionId],
   );
+}
+
+/**
+ * Ask the member how the session went, once.
+ *
+ * The trainer's Finish Workout has always done this; the member's own submit
+ * did not, so a self-workout got a review but never the four-tap feedback
+ * prompt. Deduped by the service (one request per workout session, and none
+ * when a PT session on the same day already asked).
+ */
+async function requestWorkoutFeedback(sessionId) {
+  const { rows } = await pool.query(
+    `SELECT id, client_id, organization_id, trainer_id, session_date, program_name
+       FROM workout_sessions WHERE id = $1`,
+    [sessionId],
+  );
+  const session = rows[0];
+  if (!session) return;
+  const request = await feedback.createWorkoutRequest(pool, {
+    orgId: session.organization_id,
+    workoutSessionId: session.id,
+    clientId: session.client_id,
+    trainerId: session.trainer_id,
+    completedAt: new Date(),
+    sessionDate: session.session_date,
+  });
+  if (request) {
+    await feedback.notifyMemberOfRequest(pool, {
+      clientId: session.client_id,
+      orgId: session.organization_id,
+      feedbackId: request.id,
+      sessionTitle: session.program_name,
+    });
+  }
+}
+
+/** One stored set as the guided workout's draft shape, in the exercise's units. */
+function draftSetFromRow(row, kind) {
+  const seconds = row.duration_seconds != null ? Number(row.duration_seconds) : null;
+  const out = {
+    weight: row.weight_kg != null ? String(Number(row.weight_kg)) : '',
+    reps: row.reps != null ? String(row.reps) : '',
+    rpe: row.rpe != null ? String(Number(row.rpe)) : '',
+    rir: row.rir != null ? String(row.rir) : '',
+    notes: row.notes || '',
+    done: row.completed === true,
+  };
+  // Reopening rebuilds the draft from the logged rows; a warm-up that came
+  // back as a working set would start counting toward volume on resubmit.
+  if (row.set_type === 'warmup') out.set_type = 'warmup';
+  if (kind === 'cardio') {
+    out.time = seconds != null ? String(Math.round(seconds / 60)) : '';
+    if (row.distance != null) {
+      const metres = row.distance_unit === 'm' ? Number(row.distance)
+        : row.distance_unit === 'mile' ? Number(row.distance) * 1609.34
+          : Number(row.distance) * 1000;
+      out.distance = String(Math.round((metres / 1000) * 100) / 100);
+    } else {
+      out.distance = '';
+    }
+  } else if (kind === 'hold' || kind === 'time') {
+    out.time = seconds != null ? String(Math.round(seconds)) : '';
+  } else if (kind === 'carry') {
+    out.distance = row.distance != null ? String(Number(row.distance)) : '';
+  }
+  return out;
+}
+
+/**
+ * Reopen a workout the trainer asked changes on.
+ *
+ * A submitted session is immutable by design, which left `changes_requested`
+ * with no path to the change: the member saw the note and could only start a
+ * different workout. Reopening keeps the same record (and the trainer's note
+ * is replaced by the resubmission) and rebuilds the draft from the sets that
+ * were actually logged, so the member corrects the work rather than retyping
+ * it.
+ */
+async function reopenMyWorkout({ clientId, orgId, sessionId }) {
+  const tx = await pool.connect();
+  try {
+    await tx.query('BEGIN');
+    const { rows } = await tx.query(
+      `SELECT * FROM workout_sessions
+        WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND source = 'member'
+          AND status = 'completed' AND review_status = 'changes_requested'
+        FOR UPDATE`,
+      [sessionId, clientId, orgId],
+    );
+    const session = rows[0];
+    if (!session) {
+      await tx.query('ROLLBACK');
+      throw new TrainingInputError(
+        'This workout is not open for changes.',
+        409,
+        'NOT_REOPENABLE',
+      );
+    }
+
+    const { rows: exerciseRows } = await tx.query(
+      `SELECT wse.id, wse.exercise_name, wse.notes, wse.prescribed_index,
+              COALESCE(json_agg(s.* ORDER BY s.set_number) FILTER (WHERE s.id IS NOT NULL), '[]') AS sets
+         FROM workout_session_exercises wse
+         LEFT JOIN workout_sets s ON s.session_exercise_id = wse.id
+        WHERE wse.session_id = $1
+        GROUP BY wse.id
+        ORDER BY wse.sort_order`,
+      [sessionId],
+    );
+
+    const prescribed = session.prescribed && typeof session.prescribed === 'object'
+      ? session.prescribed : {};
+    const prescribedByName = new Map(
+      (Array.isArray(prescribed.exercises) ? prescribed.exercises : [])
+        .map((x) => [key(x.name), x]),
+    );
+
+    const draft = {
+      version: 1,
+      request_id: session.client_request_id || `reopen-${session.id}`,
+      session_id: session.id,
+      started_at: new Date().toISOString(),
+      title: [session.workout_day, session.program_name].filter(Boolean).join(' · ') || 'Workout',
+      assignment_id: session.workout_assignment_id,
+      program_name: session.program_name,
+      workout_day: session.workout_day,
+      current: 0,
+      exercises: exerciseRows.map((row) => {
+        const planned = prescribedByName.get(key(row.exercise_name));
+        const kind = planned?.tracking_mode || 'load_reps';
+        return {
+          name: row.exercise_name,
+          kind,
+          notes: row.notes ?? '',
+          ...(row.prescribed_index != null ? { prescribed_index: row.prescribed_index } : {}),
+          sets: (Array.isArray(row.sets) ? row.sets : []).map((s) => draftSetFromRow(s, kind)),
+        };
+      }),
+    };
+
+    await tx.query(
+      `UPDATE workout_sessions
+          SET status = 'in_progress',
+              submitted_at = NULL,
+              completed_at = NULL,
+              review_status = NULL,
+              reviewed_by = NULL,
+              reviewed_at = NULL,
+              review_feedback = NULL,
+              duration_minutes = NULL,
+              started_at = NOW(),
+              draft = $2::jsonb,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [sessionId, JSON.stringify(draft)],
+    );
+    await tx.query('COMMIT');
+    return { session_id: sessionId, draft };
+  } catch (err) {
+    await tx.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') {
+      throw new TrainingInputError(
+        'Finish or discard the workout you already have open first.',
+        409,
+        'OPEN_WORKOUT_EXISTS',
+      );
+    }
+    throw err;
+  } finally {
+    tx.release();
+  }
 }
 
 /**
@@ -775,6 +969,7 @@ module.exports = {
   autosaveMyWorkout,
   abandonMyWorkout,
   submitMyWorkout,
+  reopenMyWorkout,
   DAILY_LIMIT,
   mySessionBalance,
 };

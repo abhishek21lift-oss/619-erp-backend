@@ -118,7 +118,13 @@ async function startSession({ orgId, userId, clientId, sessionDate, programName,
     const { rows } = await tx.query(
       `INSERT INTO workout_sessions (
          client_id, trainer_id, workout_assignment_id, session_date, program_name, workout_day, notes, created_by, organization_id
-       ) VALUES ($1, (SELECT trainer_id FROM pt_clients WHERE id = $1 AND organization_id = $8), $2, $3::date, $4, $5, $6, $7, $8)
+       ) VALUES ($1, COALESCE(
+           -- Who ran the session, not who is assigned to the client. A
+           -- studio with more than one coach used to attribute every session
+           -- to the client's default trainer.
+           (SELECT trainer_id FROM users WHERE id = $7),
+           (SELECT trainer_id FROM pt_clients WHERE id = $1 AND organization_id = $8)
+         ), $2, $3::date, $4, $5, $6, $7, $8)
        RETURNING *`,
       [clientId, linked, day, programName || null, dayName, notes || null, userId, orgId]
     );
@@ -150,13 +156,16 @@ async function startSession({ orgId, userId, clientId, sessionDate, programName,
 async function closeStaleSessions(orgId = null, db = pool) {
   const { rows } = await db.query(
     `UPDATE workout_sessions ws
-        SET status = 'completed', updated_at = NOW()
+        SET status = 'completed',
+            completed_at = COALESCE(completed_at, NOW()),
+            updated_at = NOW()
       WHERE ws.status = 'in_progress'
         AND ws.session_date < $1::date
         AND ($2::uuid IS NULL OR ws.organization_id = $2::uuid)
         AND EXISTS (SELECT 1 FROM workout_session_exercises wse
                       JOIN workout_sets s ON s.session_exercise_id = wse.id
-                     WHERE wse.session_id = ws.id AND s.completed = true)
+                     WHERE wse.session_id = ws.id AND s.completed = true
+                       AND s.set_type <> 'warmup')
       RETURNING ws.workout_assignment_id, ws.organization_id`,
     [studioToday(), orgId]
   );
@@ -189,7 +198,8 @@ async function abandonEmptyStaleSessions(orgId = null, db = pool) {
         AND ($2::uuid IS NULL OR ws.organization_id = $2::uuid)
         AND NOT EXISTS (SELECT 1 FROM workout_session_exercises wse
                           JOIN workout_sets s ON s.session_exercise_id = wse.id
-                         WHERE wse.session_id = ws.id AND s.completed = true)`,
+                         WHERE wse.session_id = ws.id AND s.completed = true
+                           AND s.set_type <> 'warmup')`,
     [studioToday(), orgId]
   );
   return rowCount || 0;
@@ -230,8 +240,13 @@ async function recomputeAssignmentProgress(assignmentId, orgId, db = pool) {
 // PR timeline was mostly first attempts. With `sessionId`, a set is a record
 // only when this lift was also done in an EARLIER session; later sets in the
 // same session can still beat that history and are flagged as they do.
-async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseName, weight, reps, excludeSetId = null, sessionId = null }) {
+async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseName, weight, reps, excludeSetId = null, sessionId = null, setType = 'working' }) {
   const none = { is_pr_weight: false, is_pr_reps: false, is_pr_volume: false };
+  // A warm-up is never a record, however heavy it is. Without this a heavy
+  // warm-up single would flag as a PR and then be filtered out of every list
+  // that reads the flag, which reads as a missing record rather than a
+  // deliberate exclusion.
+  if (setType === 'warmup') return none;
   if (weight == null || reps == null) return none;
 
   const matchClause = exerciseId ? 'wse.exercise_id = $3' : 'lower(btrim(wse.exercise_name)) = lower(btrim($3))';
@@ -248,7 +263,8 @@ async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseNam
        FROM workout_sets s
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE ws.client_id = $1 AND ws.organization_id = $2 AND ${matchClause} AND s.completed = true ${excludeClause}`,
+      WHERE ws.client_id = $1 AND ws.organization_id = $2 AND ${matchClause}
+        AND s.completed = true AND s.set_type <> 'warmup' ${excludeClause}`,
     params
   );
   const prev = rows[0] || {};
@@ -324,11 +340,13 @@ async function pendingMemberReviews({ orgId, clientId = null }, db = pool) {
               WHERE wse.session_id = ws.id) AS exercise_count,
             (SELECT COUNT(*)::int FROM workout_sets s
                JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
-              WHERE wse.session_id = ws.id AND s.completed = TRUE) AS set_count,
+              WHERE wse.session_id = ws.id AND s.completed = TRUE
+                AND s.set_type <> 'warmup') AS set_count,
             COALESCE((SELECT SUM(s.weight_kg * s.reps)
                         FROM workout_sets s
                         JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
-                       WHERE wse.session_id = ws.id AND s.completed = TRUE), 0) AS volume
+                       WHERE wse.session_id = ws.id AND s.completed = TRUE
+                         AND s.set_type <> 'warmup'), 0) AS volume
        FROM workout_sessions ws
        JOIN pt_clients c ON c.id = ws.client_id
       WHERE ws.organization_id = $1

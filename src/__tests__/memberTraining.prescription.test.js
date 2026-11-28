@@ -61,7 +61,8 @@ describe('normaliseWorkout', () => {
     const w = normaliseWorkout(body());
     expect(w.exercises[0].sets[0]).toEqual({
       weight_kg: 100, reps: 5, duration_seconds: null, distance_m: null,
-      rpe: 8.5, rir: 2, tempo: '3-1-1-0', rest_seconds: 180, notes: 'felt heavy',
+      rpe: 8.5, rir: 2, tempo: '3-1-1-0', rest_seconds: 180, set_type: 'working',
+      notes: 'felt heavy',
     });
   });
 
@@ -94,9 +95,9 @@ describe('logMyWorkout', () => {
     expect(exercise.params[4]).toBe('Knees track out');
 
     const set = mockQueries.find((q) => /INSERT INTO workout_sets/.test(q.sql));
-    expect(set.sql).toContain('rpe, rir, tempo, rest_seconds, notes');
+    expect(set.sql).toContain('rpe, rir, tempo, rest_seconds, set_type, notes');
     // Positional params after the ten the old statement wrote.
-    expect(set.params.slice(10)).toEqual([8.5, 2, '3-1-1-0', 180, 'felt heavy']);
+    expect(set.params.slice(10)).toEqual([8.5, 2, '3-1-1-0', 180, 'working', 'felt heavy']);
   });
 
   it('writes nulls, not zeros, when nothing was recorded', async () => {
@@ -105,6 +106,6 @@ describe('logMyWorkout', () => {
     await logMyWorkout(CLIENT, ORG, 'u-1', bare);
 
     const set = mockQueries.find((q) => /INSERT INTO workout_sets/.test(q.sql));
-    expect(set.params.slice(10)).toEqual([null, null, null, null, null]);
+    expect(set.params.slice(10)).toEqual([null, null, null, null, 'working', null]);
   });
 });

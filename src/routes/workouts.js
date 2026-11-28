@@ -118,10 +118,11 @@ function exerciseParams(ex) {
  * empty block the UI has to special-case.
  */
 function protocolJson(value) {
-  if (Array.isArray(value)) return value.length ? JSON.stringify(value) : null;
-  if (value && typeof value === 'object') {
-    return Object.keys(value).length ? JSON.stringify(value) : null;
-  }
+  // An EXPLICIT empty array/object is a value: it clears the protocol on PUT,
+  // whose COALESCE treats SQL NULL as "leave it alone". It used to collapse
+  // to null, so a trainer could add a warm-up but never remove one.
+  if (Array.isArray(value)) return JSON.stringify(value);
+  if (value && typeof value === 'object') return JSON.stringify(value);
   const s = typeof value === 'string' ? value.trim() : '';
   return s ? JSON.stringify([s]) : null;
 }
@@ -437,6 +438,9 @@ router.get('/plans/:id', auth, requireTrainer, async (req, res, next) => {
     const { rows: planRows } = await pool.query(
       `SELECT wp.* FROM workout_plans wp
         WHERE wp.id = $1 AND wp.deleted_at IS NULL
+          -- An archived version is is_active = false but is still history a
+          -- trainer may open. A deactivated plan is not.
+          AND (wp.is_active = TRUE OR wp.parent_plan_id IS NOT NULL)
         ${tenant.sql ? `AND ${tenant.sql}` : ''}`,
       [req.params.id, ...tenant.params]
     );
@@ -1010,7 +1014,7 @@ router.post('/plans/:id/versions', auth, requireTrainer, async (req, res, next) 
 });
 
 // GET /api/workouts/plans/:id/versions — the archived states, newest first.
-router.get('/plans/:id/versions', auth, async (req, res, next) => {
+router.get('/plans/:id/versions', auth, requireTrainer, async (req, res, next) => {
   try {
     // Scoped through the PARENT, so a caller who cannot read the plan cannot
     // read its history either — the snapshots carry the same organization_id,
@@ -1455,7 +1459,10 @@ router.get('/assignments/:id', auth, requireTrainer, async (req, res, next) => {
     const guard = ' AND wa.organization_id = $2';
     const { rows: assignRows } = await pool.query(`
       SELECT wa.*, wp.name AS plan_name, wp.goal AS plan_goal,
-             wp.duration_weeks, wp.sessions_per_week
+             wp.duration_weeks, wp.sessions_per_week,
+             wp.progression_type, wp.progression_amount, wp.progression_every_weeks,
+             wp.periodization_model, wp.block_phases,
+             wp.deload_every_weeks, wp.deload_intensity_pct
         FROM workout_assignments wa
         JOIN workout_plans wp ON wp.id = wa.workout_plan_id
        WHERE wa.id = $1${guard}`,
@@ -1466,19 +1473,37 @@ router.get('/assignments/:id', auth, requireTrainer, async (req, res, next) => {
 
     const { rows: exercises } = await pool.query(
       `SELECT we.id, we.exercise_id, e.name, e.muscle_group, we.sets, we.reps,
-              we.rest_seconds, we.day_of_week, we.sort_order, we.notes,
-              we.target_weight, we.config, e.prescription_mode_primary
+              we.rest_seconds, we.day_of_week, we.week_number, we.sort_order,
+              we.notes, we.target_weight, we.tempo, we.rpe, we.rir,
+              we.warmup_sets, we.superset_group, we.config,
+              e.prescription_mode_primary, e.exercise_type
          FROM workout_exercises we
          LEFT JOIN exercises e ON e.id = we.exercise_id
         WHERE we.workout_plan_id = $1
         ORDER BY we.day_of_week, we.sort_order`,
       [assignment.workout_plan_id]
     );
+
+    // The week this assignment is on NOW, resolved the same way the member
+    // app and the trainer's session resolve it. Returning the stored week-1
+    // rows while labelling them with current_week made the two disagree.
+    const week = programmeWeek(assignment.start_date, studioToday(), assignment.duration_weeks);
+    const byDay = new Map();
+    for (const ex of exercises) {
+      const day = ex.day_of_week ?? 0;
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push(ex);
+    }
+    const resolved = [];
+    for (const rows of byDay.values()) resolved.push(...resolveWeek(rows, assignment, week).exercises);
+    resolved.sort((a, b) => (a.day_of_week ?? 0) - (b.day_of_week ?? 0)
+      || (a.sort_order ?? 0) - (b.sort_order ?? 0));
+
     res.json({
       ...assignment,
-      // Same figure as the list endpoint: the week this assignment is on now.
-      current_week: programmeWeek(assignment.start_date, studioToday(), assignment.duration_weeks),
-      exercises,
+      current_week: week,
+      week,
+      exercises: resolved,
     });
   } catch (err) {
     next(err);
@@ -1688,19 +1713,25 @@ router.patch('/assignments/:id', auth, requireTrainer, async (req, res, next) =>
 // client's own portal display back as their completion.
 router.put('/assignments/:id/progress', auth, requireTrainer, async (req, res, next) => {
   try {
-    const pct = parseInt(req.body.progress_pct);
-    if (isNaN(pct) || pct < 0 || pct > 100)
-      return res.status(400).json({ error: 'progress_pct must be 0-100' });
-
+    // progress_pct is derived, not typed. Migration 220 recomputes it from
+    // completed sessions on every set and plan change; a value written here
+    // used to survive until the next logged set and then silently revert.
+    // The route stays for older clients, but it now asks the database for the
+    // same number every other writer uses.
     const scope = tenantScope(req);
-    const guard = ' AND organization_id = $3';
-    const { rows } = await pool.query(`
-      UPDATE workout_assignments SET progress_pct=$1, updated_at=NOW()
-      WHERE id=$2${guard} RETURNING *`,
-      [pct, req.params.id, scope.orgId]
+    const { rows: found } = await pool.query(
+      `SELECT recompute_assignment_progress(wa.id) AS progress_pct
+         FROM workout_assignments wa
+        WHERE wa.id = $1 AND wa.organization_id = $2`,
+      [req.params.id, scope.orgId],
     );
-    if (!rows[0]) return res.status(404).json({ error: 'Assignment not found' });
-    res.json({ message: 'Progress updated', assignment: rows[0] });
+    if (!found[0]) return res.status(404).json({ error: 'Assignment not found' });
+
+    const { rows } = await pool.query(
+      'SELECT * FROM workout_assignments WHERE id = $1 AND organization_id = $2',
+      [req.params.id, scope.orgId],
+    );
+    res.json({ message: 'Progress recomputed', assignment: rows[0] });
   } catch (err) {
     next(err);
   }

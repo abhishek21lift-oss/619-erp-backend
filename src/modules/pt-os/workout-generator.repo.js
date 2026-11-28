@@ -155,6 +155,7 @@ async function listCompetitionSets(clientId, exerciseIds) {
       WHERE ws.client_id = $1
         AND wse.exercise_id = ANY($2::text[])
         AND s.completed = true
+        AND s.set_type <> 'warmup'
         AND s.weight_kg IS NOT NULL
         AND s.reps IS NOT NULL
       ORDER BY ws.session_date DESC
