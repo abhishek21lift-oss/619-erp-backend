@@ -211,6 +211,20 @@ async function abandonEmptyStaleSessions(orgId = null, db = pool) {
 //
 // Scoped to the studio as well as the id: the callers have already checked
 // the assignment is theirs, and this keeps it that way if one ever does not.
+/**
+ * Freeze the prescription a trainer-led session opened on.
+ *
+ * Kept here rather than in the route so the HTTP adapter's SQL count does not
+ * grow (architecture.layering.convention): the query is data access, and the
+ * adapter should not own it.
+ */
+async function savePrescriptionSnapshot(sessionId, prescribed, db = pool) {
+  await db.query(
+    'UPDATE workout_sessions SET prescribed = $2::jsonb WHERE id = $1',
+    [sessionId, JSON.stringify(prescribed)],
+  );
+}
+
 async function recomputeAssignmentProgress(assignmentId, orgId, db = pool) {
   if (!assignmentId) return;
   // The rule itself lives in the database (recompute_assignment_progress,
@@ -427,6 +441,7 @@ async function memberSessionReviewState({ sessionId, orgId }) {
 
 module.exports = {
   recomputeAssignmentProgress, computePrFlags, startSession, closeStaleSessions,
+  savePrescriptionSnapshot,
   abandonEmptyStaleSessions, getSessionState, ensureSessionWritable, SessionStartError,
   pendingMemberReviews, reviewMemberSession, memberSessionReviewState,
   // exported for tests

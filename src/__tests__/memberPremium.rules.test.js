@@ -121,7 +121,8 @@ describe('normaliseWorkout', () => {
     });
     const set = (over) => ({
       weight_kg: null, reps: null, duration_seconds: null, distance_m: null,
-      rpe: null, rir: null, tempo: null, rest_seconds: null, notes: null, ...over,
+      rpe: null, rir: null, tempo: null, rest_seconds: null, set_type: 'working',
+      notes: null, ...over,
     });
     expect(w.exercises).toEqual([
       { name: 'Row', notes: null, sets: [set({ weight_kg: 40, reps: 10 })] },

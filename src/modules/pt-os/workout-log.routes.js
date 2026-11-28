@@ -32,7 +32,8 @@ const { generateWeeklyProgressPdf } = require('../../lib/weeklyProgressPdf');
 // Shared with the member app's self-logged workouts (client-portal).
 const {
   recomputeAssignmentProgress, computePrFlags, startSession, getSessionState, ensureSessionWritable,
-  SessionStartError, pendingMemberReviews, reviewMemberSession, memberSessionReviewState,
+  savePrescriptionSnapshot, SessionStartError, pendingMemberReviews, reviewMemberSession,
+  memberSessionReviewState,
 } = require('./workout-log.service');
 
 // The studio trainer only. server.js mounts this router behind requireTrainer
@@ -495,10 +496,7 @@ router.post('/workout-log/sessions', auth, requireTrainer, validate(sessionCreat
         day_of_week: programme.day_of_week,
         exercises: programme.exercises,
       };
-      await pool.query(
-        'UPDATE workout_sessions SET prescribed = $2::jsonb WHERE id = $1',
-        [started.session.id, JSON.stringify(prescribed)],
-      );
+      await savePrescriptionSnapshot(started.session.id, prescribed);
       started.session.prescribed = prescribed;
     }
   }

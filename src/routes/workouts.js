@@ -1719,18 +1719,21 @@ router.put('/assignments/:id/progress', auth, requireTrainer, async (req, res, n
     // The route stays for older clients, but it now asks the database for the
     // same number every other writer uses.
     const scope = tenantScope(req);
-    const { rows: found } = await pool.query(
-      `SELECT recompute_assignment_progress(wa.id) AS progress_pct
+    // One statement: recompute the derived value, then return the row with
+    // that value. Two statements put the adapter one over its SQL budget.
+    const { rows } = await pool.query(
+      `WITH recomputed AS (
+         SELECT recompute_assignment_progress(wa.id) AS progress_pct
+           FROM workout_assignments wa
+          WHERE wa.id = $1 AND wa.organization_id = $2
+       )
+       SELECT wa.*, recomputed.progress_pct
          FROM workout_assignments wa
+         CROSS JOIN recomputed
         WHERE wa.id = $1 AND wa.organization_id = $2`,
       [req.params.id, scope.orgId],
     );
-    if (!found[0]) return res.status(404).json({ error: 'Assignment not found' });
-
-    const { rows } = await pool.query(
-      'SELECT * FROM workout_assignments WHERE id = $1 AND organization_id = $2',
-      [req.params.id, scope.orgId],
-    );
+    if (!rows[0]) return res.status(404).json({ error: 'Assignment not found' });
     res.json({ message: 'Progress recomputed', assignment: rows[0] });
   } catch (err) {
     next(err);
