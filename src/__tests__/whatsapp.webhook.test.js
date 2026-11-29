@@ -180,7 +180,11 @@ describe('replay protection', () => {
   it('rejects an event stamped too far in the future', async () => {
     // Rejecting only the past would let a future-stamped capture replay once
     // the clock caught up.
-    const ahead = Math.floor(Date.now() / 1000) + 301;
+    //
+    // An hour ahead, not 301 seconds: the handler reads its own clock, so at
+    // the 300-second boundary a single tick between this line and that read
+    // puts the event back inside the window and the test fails on CI alone.
+    const ahead = Math.floor(Date.now() / 1000) + 3600;
     const res = await post(makeEvent(), { tsSec: ahead });
     expect(res.status).toBe(400);
   });
