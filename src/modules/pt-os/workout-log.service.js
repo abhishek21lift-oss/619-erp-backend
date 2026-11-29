@@ -441,6 +441,23 @@ async function memberSessionReviewState({ sessionId, orgId }) {
 }
 
 /**
+ * Void a completed session, keeping the row and its sets for the audit trail.
+ * Returns the voided row, or null when the session is not voidable — the
+ * caller decides between 404 (not in this org) and 409 (wrong state).
+ */
+async function voidSession({ sessionId, orgId, userId, reason }) {
+  const { rows } = await pool.query(
+    `UPDATE workout_sessions
+        SET status = 'voided', voided_at = NOW(), voided_by = $3,
+            void_reason = $4, updated_at = NOW()
+      WHERE id = $1 AND organization_id = $2 AND status = 'completed'
+      RETURNING id, client_id, workout_assignment_id, status, voided_at, void_reason`,
+    [sessionId, orgId, userId, reason || null]
+  );
+  return rows[0] || null;
+}
+
+/**
  * Per-session best set + estimated 1RM + volume for one exercise, plus the
  * cardio equivalents when the exercise was a run rather than a lift.
  *
@@ -514,7 +531,7 @@ module.exports = {
   exerciseProgress,
   savePrescriptionSnapshot,
   abandonEmptyStaleSessions, getSessionState, ensureSessionWritable, SessionStartError,
-  pendingMemberReviews, reviewMemberSession, memberSessionReviewState,
+  pendingMemberReviews, reviewMemberSession, memberSessionReviewState, voidSession,
   // exported for tests
   requestDate, weekdayOf,
 };

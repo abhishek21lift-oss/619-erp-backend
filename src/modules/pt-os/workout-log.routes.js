@@ -34,7 +34,7 @@ const {
   recomputeAssignmentProgress, computePrFlags, startSession, getSessionState, ensureSessionWritable,
   exerciseProgress,
   savePrescriptionSnapshot, SessionStartError, pendingMemberReviews, reviewMemberSession,
-  memberSessionReviewState,
+  memberSessionReviewState, voidSession,
 } = require('./workout-log.service');
 
 // The studio trainer only. server.js mounts this router behind requireTrainer
@@ -468,15 +468,12 @@ router.post('/workout-log/sessions/:id/void', auth, requireTrainer, wrap(async (
   }
 
   const scope = tenantScope(req);
-  const { rows } = await pool.query(
-    `UPDATE workout_sessions
-        SET status = 'voided', voided_at = NOW(), voided_by = $3,
-            void_reason = $4, updated_at = NOW()
-      WHERE id = $1 AND organization_id = $2 AND status = 'completed'
-      RETURNING id, client_id, workout_assignment_id, status, voided_at, void_reason`,
-    [req.params.id, scope.orgId, req.user.id, reason || null]
-  );
-  const voided = rows[0];
+  const voided = await voidSession({
+    sessionId: req.params.id,
+    orgId: scope.orgId,
+    userId: req.user.id,
+    reason,
+  });
   if (!voided) {
     const state = await memberSessionReviewState({ sessionId: req.params.id, orgId: scope.orgId });
     if (!state) return res.status(404).json({ error: { code: 'NOT_FOUND' } });

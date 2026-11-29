@@ -59,14 +59,15 @@ describe('POST /plans/:id/archive', () => {
     const res = await request(app).post(`/api/workouts/plans/${PLAN}/archive`).expect(200);
     expect(res.body.message).toMatch(/archived/i);
 
-    const update = find(/UPDATE workout_plans SET is_active = false/);
-    expect(update).toBeDefined();
+    const update = pool.query.mock.calls.find(([s]) => /UPDATE workout_plans SET is_active = \$3/.test(String(s)));
+    expect(update?.[1]).toEqual([PLAN, ORG, false]);
     expect(find(/UPDATE workout_assignments/)).toBeUndefined();
   });
 
   it('can be undone', async () => {
     await request(app).post(`/api/workouts/plans/${PLAN}/unarchive`).expect(200);
-    expect(find(/UPDATE workout_plans SET is_active = true/)).toBeDefined();
+    const update = pool.query.mock.calls.find(([s]) => /UPDATE workout_plans SET is_active = \$3/.test(String(s)));
+    expect(update?.[1]).toEqual([PLAN, ORG, true]);
   });
 
   it('refuses to archive a version snapshot', async () => {

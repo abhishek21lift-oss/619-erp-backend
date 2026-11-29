@@ -15,6 +15,7 @@ const { shapeError, syncAssignmentEnds } = require('../lib/workoutPlanShape');
 const { retireOthers, retireAssignment, patchAssignment } = require('../modules/pt-os/assignment-lifecycle');
 const { classifyGoal } = require('../modules/pt-os/goal-classification');
 const { findVisibleExercise } = require('../lib/exercise-access');
+const planVersions = require('../modules/pt-os/plan-versions.repository');
 
 // '/api/workouts/exercises' and '/exercises/meta' were here: read-only
 // duplicates of /api/exercises kept for older clients. There are none — the
@@ -1059,33 +1060,11 @@ router.get('/plans/:id/versions', auth, requireTrainer, async (req, res, next) =
 // the list, so a snapshot id from another studio is a 404.
 router.get('/plans/:id/versions/:versionId', auth, requireTrainer, async (req, res, next) => {
   try {
-    const tenant = planReadFilter(req, 2);
-    const { rows: parent } = await pool.query(
-      `SELECT wp.id FROM workout_plans wp
-        WHERE wp.id = $1 AND wp.deleted_at IS NULL
-        ${tenant.sql ? `AND ${tenant.sql}` : ''}`,
-      [req.params.id, ...tenant.params]
-    );
-    if (!parent[0]) return res.status(404).json({ error: 'Workout plan not found' });
+    const found = await planVersions.findVersion(req.params.id, req.params.versionId, orgIdOf(req));
+    if (found.missing === 'plan') return res.status(404).json({ error: 'Workout plan not found' });
+    if (found.missing === 'version') return res.status(404).json({ error: 'Version not found' });
 
-    const { rows } = await pool.query(
-      `SELECT wp.* FROM workout_plans wp
-        WHERE wp.id = $2 AND wp.parent_plan_id = $1 AND wp.deleted_at IS NULL`,
-      [req.params.id, req.params.versionId]
-    );
-    const snapshot = rows[0];
-    if (!snapshot) return res.status(404).json({ error: 'Version not found' });
-
-    const { rows: exercises } = await pool.query(
-      `SELECT ${EXERCISE_SELECT}
-         FROM workout_exercises we
-         LEFT JOIN exercises e ON e.id = we.exercise_id
-        WHERE we.workout_plan_id = $1
-        ORDER BY we.day_of_week, we.sort_order`,
-      [snapshot.id]
-    );
-
-    res.json({ ...snapshot, week: 1, exercises });
+    res.json({ ...found.snapshot, week: 1, exercises: found.exercises });
   } catch (err) {
     next(err);
   }
@@ -1108,71 +1087,20 @@ router.post('/plans/:id/versions/:versionId/restore', auth, requireTrainer, asyn
       return res.status(404).json({ error: 'Workout plan not found' });
     }
 
-    const { rows: snapRows } = await client.query(
-      `SELECT * FROM workout_plans
-        WHERE id = $1 AND parent_plan_id = $2 AND deleted_at IS NULL`,
-      [req.params.versionId, req.params.id]
-    );
-    const snapshot = snapRows[0];
+    const snapshot = await planVersions.findSnapshot(client, req.params.id, req.params.versionId);
     if (!snapshot) {
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Version not found' });
     }
 
-    // Replace the whole prescription in one transaction. A half-restored plan
-    // would mix two blocks and is worse than either.
-    await client.query('DELETE FROM workout_exercises WHERE workout_plan_id = $1', [req.params.id]);
-    await client.query(
-      `INSERT INTO workout_exercises (
-         id, workout_plan_id, exercise_id, day_of_week, week_number, sort_order,
-         sets, reps, rest_seconds, notes,
-         target_weight, tempo, rpe, rir, warmup_sets, superset_group,
-         alternatives, cues, config)
-       SELECT gen_random_uuid()::text, $1, exercise_id, day_of_week, week_number, sort_order,
-              sets, reps, rest_seconds, notes,
-              target_weight, tempo, rpe, rir, warmup_sets, superset_group,
-              alternatives, cues, config
-         FROM workout_exercises WHERE workout_plan_id = $2`,
-      [req.params.id, snapshot.id]
-    );
+    const plan = await planVersions.restoreSnapshot(client, req.params.id, snapshot);
 
-    const { rows } = await client.query(
-      `UPDATE workout_plans SET
-         description = $2,
-         goal = $3,
-         difficulty = $4,
-         duration_weeks = $5,
-         sessions_per_week = $6,
-         progression_type = $7,
-         progression_amount = $8,
-         progression_every_weeks = $9,
-         warmup_protocol = $10::jsonb,
-         mobility_protocol = $11::jsonb,
-         cooldown_protocol = $12::jsonb,
-         periodization_model = $13,
-         split_name = $14,
-         block_phases = $15::jsonb,
-         deload_every_weeks = $16,
-         deload_intensity_pct = $17,
-         version = version + 1,
-         updated_at = NOW()
-       WHERE id = $1 RETURNING *`,
-      [
-        req.params.id, snapshot.description, snapshot.goal, snapshot.difficulty,
-        snapshot.duration_weeks, snapshot.sessions_per_week,
-        snapshot.progression_type, snapshot.progression_amount, snapshot.progression_every_weeks,
-        snapshot.warmup_protocol, snapshot.mobility_protocol, snapshot.cooldown_protocol,
-        snapshot.periodization_model, snapshot.split_name, snapshot.block_phases,
-        snapshot.deload_every_weeks, snapshot.deload_intensity_pct,
-      ]
-    );
-
-    if (Number(live.duration_weeks) !== Number(rows[0].duration_weeks)) {
-      await syncAssignmentEnds(client, req.params.id, live.duration_weeks, rows[0].duration_weeks, orgIdOf(req));
+    if (Number(live.duration_weeks) !== Number(plan.duration_weeks)) {
+      await syncAssignmentEnds(client, req.params.id, live.duration_weeks, plan.duration_weeks, orgIdOf(req));
     }
 
     await client.query('COMMIT');
-    res.json({ message: `Restored version ${snapshot.version}`, plan: rows[0] });
+    res.json({ message: `Restored version ${snapshot.version}`, plan });
   } catch (err) {
     await client.query('ROLLBACK');
     next(err);
@@ -1522,10 +1450,7 @@ router.post('/plans/:id/archive', auth, requireTrainer, async (req, res, next) =
     if (!plan || plan.parent_plan_id) {
       return res.status(404).json({ error: 'Workout plan not found' });
     }
-    await pool.query(
-      `UPDATE workout_plans SET is_active = false, updated_at = NOW() WHERE id = $1`,
-      [req.params.id]
-    );
+    await planVersions.setArchived(req.params.id, orgIdOf(req), false);
     res.json({ message: 'Workout plan archived' });
   } catch (err) {
     next(err);
@@ -1539,10 +1464,7 @@ router.post('/plans/:id/unarchive', auth, requireTrainer, async (req, res, next)
     if (!plan || plan.parent_plan_id) {
       return res.status(404).json({ error: 'Workout plan not found' });
     }
-    await pool.query(
-      `UPDATE workout_plans SET is_active = true, updated_at = NOW() WHERE id = $1`,
-      [req.params.id]
-    );
+    await planVersions.setArchived(req.params.id, orgIdOf(req), true);
     res.json({ message: 'Workout plan restored' });
   } catch (err) {
     next(err);
