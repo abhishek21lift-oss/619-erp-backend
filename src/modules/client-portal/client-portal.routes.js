@@ -601,6 +601,21 @@ router.delete('/workout/sessions/:id', wrap(async (req, res) => {
   }
 }));
 
+// POST /api/me/workout/sessions/:id/reopen — correct a workout the trainer
+// asked changes on. The session stays the same record; the draft is rebuilt
+// from the sets the member actually logged.
+router.post('/workout/sessions/:id/reopen', wrap(async (req, res) => {
+  const { clientId, orgId } = selfOf(req);
+  try {
+    const result = await training.reopenMyWorkout({
+      clientId, orgId, sessionId: req.params.id,
+    });
+    res.json({ data: result });
+  } catch (err) {
+    if (!inputError(res, err, training.TrainingInputError)) throw err;
+  }
+}));
+
 // POST /api/me/workout/sessions/:id/submit — finalise, and queue for review
 router.post('/workout/sessions/:id/submit', wrap(async (req, res) => {
   const { clientId, orgId } = selfOf(req);

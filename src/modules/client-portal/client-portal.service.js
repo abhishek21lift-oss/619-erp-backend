@@ -79,7 +79,9 @@ async function myWorkout(clientId, orgId) {
             p.id AS plan_id, p.name, p.description, p.goal, p.difficulty,
             p.duration_weeks, p.sessions_per_week,
             p.progression_type, p.progression_amount, p.progression_every_weeks,
+            p.deload_every_weeks, p.deload_intensity_pct,
             p.periodization_model, p.block_phases,
+            p.warmup_protocol, p.mobility_protocol, p.cooldown_protocol,
             EXISTS (
               SELECT 1 FROM workout_exercises we
                WHERE we.workout_plan_id = a.workout_plan_id
@@ -89,7 +91,7 @@ async function myWorkout(clientId, orgId) {
        JOIN workout_plans p ON p.id = a.workout_plan_id AND p.deleted_at IS NULL
       WHERE a.client_id = $1 AND a.organization_id = $2 AND a.status = 'active'
       ORDER BY a.start_date DESC NULLS LAST, a.created_at DESC
-      LIMIT 5`,
+      LIMIT 20`,
     [clientId, orgId, dow],
   );
 
@@ -178,6 +180,11 @@ async function myWorkout(clientId, orgId) {
       start_date: a.start_date,
       end_date: a.end_date,
       current_week: week,
+      // The plan-level protocols the trainer (or the AI generator) wrote.
+      // They were stored and duplicated but never reached the member.
+      warmup_protocol: a.warmup_protocol ?? null,
+      mobility_protocol: a.mobility_protocol ?? null,
+      cooldown_protocol: a.cooldown_protocol ?? null,
       days,
     };
   });
