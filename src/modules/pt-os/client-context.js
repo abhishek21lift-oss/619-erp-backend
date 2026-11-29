@@ -714,6 +714,7 @@ async function sweepRoster(orgId, { trainerId = null, windowWeeks = DEFAULT_WIND
           AND c.organization_id = $1
           AND ($2::text IS NULL OR c.trainer_id = $2)
           AND ws.session_date >= CURRENT_DATE - ($3 * INTERVAL '1 week')
+          AND ws.status <> 'voided'
         ORDER BY ws.session_date DESC
         LIMIT ${MAX_SWEEP_SETS}`,
       [orgId || null, trainerId || null, weeks],
@@ -783,12 +784,15 @@ async function sweepRoster(orgId, { trainerId = null, windowWeeks = DEFAULT_WIND
  * separate decisions and they need their own evidence.
  */
 const TRAINING_HAPPENED = `(
-  ws.status = 'completed'
-  OR EXISTS (
+  ws.status <> 'voided'
+  AND (
+    ws.status = 'completed'
+    OR EXISTS (
     SELECT 1
       FROM workout_session_exercises wse
       JOIN workout_sets s ON s.session_exercise_id = wse.id
-     WHERE wse.session_id = ws.id
+       WHERE wse.session_id = ws.id
+    )
   )
 )`;
 

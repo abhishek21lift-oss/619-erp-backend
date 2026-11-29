@@ -543,6 +543,25 @@ router.get('/workout/last', wrap(async (req, res) => {
   res.json({ data: await training.lastPerformance(clientId, orgId, names) });
 }));
 
+// GET /api/me/workout/progress?exercise_id=|exercise_name=
+// One exercise's per-session best, for the member's own strength trend. Same
+// arithmetic as the trainer's analytics endpoint, scoped to the signed-in
+// member — client_id is never read from the request.
+router.get('/workout/progress', wrap(async (req, res) => {
+  const { clientId, orgId } = selfOf(req);
+  const { exercise_id, exercise_name } = req.query;
+  if (!exercise_id && !exercise_name) {
+    return res.status(400).json({ error: { code: 'MISSING_PARAMS', message: 'Name an exercise.' } });
+  }
+  const data = await training.exerciseProgress({
+    clientId,
+    orgId,
+    exerciseId: exercise_id || null,
+    exerciseName: exercise_name || null,
+  });
+  res.json({ data });
+}));
+
 // ── Self workout sessions ────────────────────────────────────────────────────
 //
 // Start/resume, autosave and discard. The permission is checked on START only:

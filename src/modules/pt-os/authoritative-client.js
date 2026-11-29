@@ -146,10 +146,12 @@ async function loadClientSources(clientId, orgId, {
       const days = Math.max(1, Math.min(365, Number(sessionDays) || 28));
       add('sessions', `SELECT status, session_date FROM workout_sessions
           WHERE client_id = $1 AND session_date >= CURRENT_DATE - $2::int
+            AND status <> 'voided'
           ORDER BY session_date DESC`, [clientId, days]);
     } else {
       add('sessions', `SELECT status, session_date FROM workout_sessions
           WHERE client_id = $1 AND session_date >= CURRENT_DATE - ($2 * INTERVAL '1 week')
+            AND status <> 'voided'
           ORDER BY session_date DESC`, [clientId, weeks]);
     }
   }
@@ -163,6 +165,7 @@ async function loadClientSources(clientId, orgId, {
          LEFT JOIN exercises e ON e.id = wse.exercise_id
         WHERE ws.client_id = $1
           AND ws.session_date >= CURRENT_DATE - ($2 * INTERVAL '1 week')
+          AND ws.status <> 'voided'
         ORDER BY ws.session_date DESC
         LIMIT ${MAX_SETS}`, [clientId, weeks]);
   }
@@ -178,10 +181,12 @@ async function loadClientSources(clientId, orgId, {
             JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
             JOIN workout_sessions ws ON ws.id = wse.session_id
            WHERE ws.client_id = $1
+             AND ws.status <> 'voided'
              AND (s.is_pr_weight OR s.is_pr_reps OR s.is_pr_volume)
            ORDER BY ws.session_date DESC LIMIT 60`);
     add('lastSession', `SELECT session_date, status FROM workout_sessions
            WHERE client_id = $1 AND session_date <= CURRENT_DATE
+             AND status <> 'voided'
            ORDER BY session_date DESC LIMIT 1`);
   } else if (clinical || assessment) {
     add('assessment', `SELECT * FROM pt_assessments WHERE client_id = $1

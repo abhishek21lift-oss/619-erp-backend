@@ -107,6 +107,7 @@ async function workoutAdherence(orgId, clientId, fromDate, toDate) {
           FROM workout_assignments wa
           JOIN workout_plans wp ON wp.id = wa.workout_plan_id
          WHERE wa.client_id = $2 AND wa.organization_id = $1 AND wa.status = 'active'
+           AND (wa.end_date IS NULL OR wa.end_date >= CURRENT_DATE)
          ORDER BY wa.start_date DESC LIMIT 1) AS sessions_per_week`,
     [orgId, clientId, fromDate, toDate]
   );

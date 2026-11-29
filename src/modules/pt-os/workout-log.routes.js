@@ -17,7 +17,6 @@ const { auth, requireTrainer } = require('../../middleware/auth');
 const { validate } = require('../../middleware/validate');
 const { z } = require('../../lib/validation');
 const { logActivity } = require('../../lib/activityLog');
-const { calc1RM } = require('../progress/fitness-scoring');
 const { checkTrainingEligibility } = require('../../lib/screeningGate');
 const { tenantScope, orgIdOf } = require('../../lib/tenant-db');
 const feedback = require('../session-feedback/feedback.service');
@@ -25,15 +24,17 @@ const feedback = require('../session-feedback/feedback.service');
 // re-implement it — see pt-os.service.getTodayRoster.
 const svc = require('./pt-os.service');
 const { clientInOrg } = require('../../lib/orgGuard');
-const { today: studioToday, dbDate } = require('../../lib/appTime');
+const memberTraining = require('../client-portal/member-training.service');
+const { today: studioToday } = require('../../lib/appTime');
 const { programmeWeek, resolveWeek } = require('./progression');
 const { adherence, muscleWeek, prTimeline, missedDays, weekStart } = require('./training-analytics');
 const { generateWeeklyProgressPdf } = require('../../lib/weeklyProgressPdf');
 // Shared with the member app's self-logged workouts (client-portal).
 const {
   recomputeAssignmentProgress, computePrFlags, startSession, getSessionState, ensureSessionWritable,
+  exerciseProgress,
   savePrescriptionSnapshot, SessionStartError, pendingMemberReviews, reviewMemberSession,
-  memberSessionReviewState,
+  memberSessionReviewState, voidSession,
 } = require('./workout-log.service');
 
 // The studio trainer only. server.js mounts this router behind requireTrainer
@@ -448,6 +449,82 @@ router.post('/workout-log/sessions/:id/review', auth, requireTrainer, wrap(async
     feedback: Boolean(feedback),
   });
   res.json({ data: reviewed });
+}));
+
+// POST /workout-log/sessions/:id/void — retire a submitted workout without
+// deleting it.
+//
+// A submitted member session is immutable by design, and DELETE shares the
+// same guard, so a duplicate or bogus submission stayed in volume, PRs and
+// history forever. Voiding keeps the row and its sets for the audit trail and
+// moves it out of every query that counts work.
+router.post('/workout-log/sessions/:id/void', auth, requireTrainer, wrap(async (req, res) => {
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length > 500) {
+    return res.status(400).json({ error: {
+      code: 'REASON_TOO_LONG',
+      message: 'Keep the reason to 500 characters.',
+    } });
+  }
+
+  const scope = tenantScope(req);
+  const voided = await voidSession({
+    sessionId: req.params.id,
+    orgId: scope.orgId,
+    userId: req.user.id,
+    reason,
+  });
+  if (!voided) {
+    const state = await memberSessionReviewState({ sessionId: req.params.id, orgId: scope.orgId });
+    if (!state) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+    return res.status(409).json({ error: {
+      code: 'NOT_VOIDABLE',
+      message: state.status === 'voided'
+        ? 'This workout is already voided.'
+        : 'Only a finished workout can be voided.',
+    } });
+  }
+
+  if (voided.workout_assignment_id) {
+    await recomputeAssignmentProgress(voided.workout_assignment_id, scope.orgId);
+  }
+  await logActivity(req, 'workout_log.session.void', 'workout_session', voided.id, {
+    client_id: voided.client_id,
+    reason: reason || null,
+  });
+  res.json({ data: voided });
+}));
+
+// POST /workout-log/sessions/:id/reopen — send a submitted workout back for
+// correction. The member's own reopen path requires changes_requested; a
+// trainer who spots a mistake after approving needs the same without first
+// pretending to request changes.
+router.post('/workout-log/sessions/:id/reopen', auth, requireTrainer, wrap(async (req, res) => {
+  const scope = tenantScope(req);
+  const { rows } = await pool.query(
+    `SELECT client_id FROM workout_sessions
+      WHERE id = $1 AND organization_id = $2 AND source = 'member'`,
+    [req.params.id, scope.orgId]
+  );
+  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+
+  try {
+    const result = await memberTraining.reopenMyWorkout({
+      clientId: rows[0].client_id,
+      orgId: scope.orgId,
+      sessionId: req.params.id,
+      allowAnySubmitted: true,
+    });
+    await logActivity(req, 'workout_log.session.reopen', 'workout_session', req.params.id, {
+      client_id: rows[0].client_id,
+    });
+    res.json({ data: result });
+  } catch (err) {
+    if (err instanceof memberTraining.TrainingInputError) {
+      return res.status(err.status).json({ error: { code: err.code, message: err.message } });
+    }
+    throw err;
+  }
 }));
 
 // POST /workout-log/sessions
@@ -968,43 +1045,11 @@ router.get('/workout-log/progress', auth, wrap(async (req, res) => {
   if (!client_id || (!exercise_id && !exercise_name)) {
     return res.status(400).json({ error: { code: 'MISSING_PARAMS' } });
   }
-  const matchClause = exercise_id ? 'wse.exercise_id = $2' : 'lower(btrim(wse.exercise_name)) = lower(btrim($2))';
-  const matchParam = exercise_id || exercise_name;
-  const scope = tenantScope(req);
-  const params = [client_id, matchParam];
-  let orgClause = '';
-  params.push(scope.orgId); orgClause = `AND ws.organization_id = $${params.length}`;
-
-  const { rows } = await pool.query(
-    `SELECT ws.session_date, s.weight_kg, s.reps
-       FROM workout_sets s
-       JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
-       JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE ws.client_id = $1 AND ${matchClause} AND s.completed = true
-        AND s.set_type <> 'warmup'
-        AND s.weight_kg IS NOT NULL AND s.reps IS NOT NULL ${orgClause}
-      ORDER BY ws.session_date ASC`,
-    params
-  );
-
-  const bySession = new Map();
-  for (const r of rows) {
-    // A pg DATE is a Date; String() of it is "Sat Sep 26", which the chart
-    // printed as its axis label.
-    const key = dbDate(r.session_date);
-    if (!bySession.has(key)) bySession.set(key, []);
-    bySession.get(key).push(r);
-  }
-  const data = Array.from(bySession.entries()).map(([session_date, sets]) => {
-    const volume = sets.reduce((sum, r) => sum + Number(r.weight_kg) * Number(r.reps), 0);
-    const best = sets.reduce((b, r) => (b == null || Number(r.weight_kg) > Number(b.weight_kg) ? r : b), null);
-    return {
-      session_date,
-      best_weight: Number(best.weight_kg),
-      best_reps: Number(best.reps),
-      est_1rm: calc1RM(Number(best.weight_kg), Number(best.reps), 'epley'),
-      volume: Math.round(volume * 100) / 100,
-    };
+  const data = await exerciseProgress({
+    clientId: client_id,
+    orgId: tenantScope(req).orgId,
+    exerciseId: exercise_id || null,
+    exerciseName: exercise_name || null,
   });
   res.json({ data });
 }));
@@ -1028,7 +1073,7 @@ router.get('/workout-log/volume-summary', auth, wrap(async (req, res) => {
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
       WHERE ws.client_id = $1 AND s.completed = true
-        AND s.set_type <> 'warmup'
+        AND s.set_type <> 'warmup' AND ws.status <> 'voided'
         AND s.weight_kg IS NOT NULL AND s.reps IS NOT NULL ${orgClause}
       GROUP BY period
       ORDER BY period ASC`,
@@ -1139,10 +1184,11 @@ router.get('/workout-log/analytics', auth, wrap(async (req, res) => {
          FROM workout_assignments wa
          JOIN workout_plans wp ON wp.id = wa.workout_plan_id
         WHERE wa.client_id = $1 AND wa.status = 'active'
+          AND (wa.end_date IS NULL OR wa.end_date >= $${orgId ? 3 : 2}::date)
           ${orgId ? 'AND wa.organization_id = $2' : ''}
         ORDER BY wa.start_date DESC
         LIMIT 1`,
-      orgId ? [client_id, orgId] : [client_id],
+      orgId ? [client_id, orgId, asOf] : [client_id, asOf],
     ),
 
     // The studio's row wins over the platform default. DISTINCT ON with the
@@ -1364,9 +1410,10 @@ router.post('/workout-log/weekly-report',
            FROM workout_assignments wa
            JOIN workout_plans wp ON wp.id = wa.workout_plan_id
           WHERE wa.client_id = $1 AND wa.status = 'active'
+            AND (wa.end_date IS NULL OR wa.end_date >= $${orgId ? 3 : 2}::date)
             ${orgId ? 'AND wa.organization_id = $2' : ''}
           ORDER BY wa.start_date DESC LIMIT 1`,
-        orgId ? [client_id, orgId] : [client_id],
+        orgId ? [client_id, orgId, end] : [client_id, end],
       ),
       pool.query(
         `SELECT DISTINCT ON (target_muscle) target_muscle, mev_sets, mrv_sets

@@ -73,6 +73,24 @@ function nullableText(v) {
 }
 
 const DIFFICULTIES = new Set(['beginner', 'intermediate', 'advanced']);
+
+/**
+ * Demo media is rendered in the member app, so it must be an http(s) URL.
+ * `javascript:` and `data:` URLs are refused here rather than stored and
+ * rendered by a browser later.
+ */
+function mediaUrlError(d = {}) {
+  for (const key of ['video_url', 'image_url', 'gif_url']) {
+    const raw = d[key];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    let url;
+    try { url = new URL(String(raw).trim()); } catch { url = null; }
+    if (!url || !['http:', 'https:'].includes(url.protocol)) {
+      return `${key} must be an http(s) URL`;
+    }
+  }
+  return null;
+}
 const SORTS = {
   name:        'e.name ASC',
   name_desc:   'e.name DESC',
@@ -181,6 +199,7 @@ const EXERCISE_COLUMNS = `
   e.tags, e.search_keywords, e.visibility, e.is_custom,
   e.archived_at, e.deleted_at, e.version,
   e.prescription_mode_primary, e.prescription_mode_allowed,
+  e.video_url, e.image_url, e.gif_url,
   e.primary_muscle_id, e.equipment_id, e.category_id, e.organization_id,
   e.created_by, e.updated_by, e.created_at, e.updated_at,
   m.name AS primary_muscle, m.slug AS primary_muscle_slug, m.body_region,
@@ -557,6 +576,8 @@ router.post('/', auth, async (req, res, next) => {
     if (name.length > 120) return res.status(400).json({ error: 'Exercise name is too long (max 120)' });
     if (d.difficulty && !DIFFICULTIES.has(d.difficulty))
       return res.status(400).json({ error: 'Invalid difficulty' });
+    const mediaError = mediaUrlError(d);
+    if (mediaError) return res.status(400).json({ error: mediaError });
 
     let tracking;
     try {
@@ -606,14 +627,16 @@ router.post('/', auth, async (req, res, next) => {
          beginner_notes, advanced_notes, trainer_notes,
          sets_default, reps_default, rest_seconds,
          tags, search_keywords, visibility, is_custom, organization_id,
-         created_by, updated_by, prescription_mode_primary, prescription_mode_allowed
+         created_by, updated_by, prescription_mode_primary, prescription_mode_allowed,
+         video_url, image_url, gif_url
        ) VALUES (
          $1,$2,$3,$4,COALESCE($5,'Full Body'),COALESCE($6,'beginner'),
          $7,$8,$9,$10,$11,$12,$13,$14,
          COALESCE($15,'{}'),COALESCE($16,'{}'),COALESCE($17,'{}'),COALESCE($18,'{}'),
          $19,$20,$21,$22,$23,$24,$25,
          COALESCE($26,3),COALESCE($27,12),COALESCE($28,60),
-         COALESCE($29,'{}'),$30,'private',TRUE,$31,$32,$32,$33,$34
+         COALESCE($29,'{}'),$30,'private',TRUE,$31,$32,$32,$33,$34,
+         $35,$36,$37
        )`,
       [
         id, name, slug, nullableText(d.description) ?? null,
@@ -634,6 +657,9 @@ router.post('/', auth, async (req, res, next) => {
         textArray(d.tags, 30),
         [name, d.search_keywords || '', d.equipment_name || ''].filter(Boolean).join(' ').trim(),
         orgId, req.user.id, trackingPrimary, trackingAllowed,
+        nullableText(d.video_url) ?? null,
+        nullableText(d.image_url) ?? null,
+        nullableText(d.gif_url) ?? null,
       ]
     );
 
@@ -683,6 +709,8 @@ router.put('/:id', auth, async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid difficulty' });
     if (d.name !== undefined && !String(d.name).trim())
       return res.status(400).json({ error: 'Exercise name cannot be empty' });
+    const mediaError = mediaUrlError(d);
+    if (mediaError) return res.status(400).json({ error: mediaError });
 
     // A rename is a new identity. Check it against the same scoped rule as
     // create and duplicate, excluding this row so a case-only change is not a
@@ -737,6 +765,9 @@ router.put('/:id', auth, async (req, res, next) => {
     set('beginner_notes',       nullableText(d.beginner_notes));
     set('advanced_notes',       nullableText(d.advanced_notes));
     set('trainer_notes',        nullableText(d.trainer_notes));
+    set('video_url',            nullableText(d.video_url));
+    set('image_url',            nullableText(d.image_url));
+    set('gif_url',              nullableText(d.gif_url));
     set('tags',                 textArray(d.tags, 30) ?? undefined);
     set('search_keywords',      nullableText(d.search_keywords));
     set('sets_default',         d.sets_default !== undefined ? parseInt(d.sets_default, 10) || null : undefined);
@@ -855,7 +886,8 @@ router.post('/:id/duplicate', auth, async (req, res, next) => {
          recommended_reps, recommended_sets, beginner_notes, advanced_notes, trainer_notes,
          sets_default, reps_default, rest_seconds, tags, search_keywords,
          visibility, is_custom, organization_id, created_by, updated_by,
-         prescription_mode_primary, prescription_mode_allowed
+         prescription_mode_primary, prescription_mode_allowed,
+         video_url, image_url, gif_url
        )
        SELECT $1, $2, $3, description, muscle_group, difficulty,
               primary_muscle_id, equipment_id, category_id, movement_pattern, plane_of_motion,
@@ -864,7 +896,8 @@ router.post('/:id/duplicate', auth, async (req, res, next) => {
               recommended_reps, recommended_sets, beginner_notes, advanced_notes, trainer_notes,
               sets_default, reps_default, rest_seconds, tags, $2,
               'organization', TRUE, $4, $5, $5,
-              prescription_mode_primary, prescription_mode_allowed
+              prescription_mode_primary, prescription_mode_allowed,
+              video_url, image_url, gif_url
          FROM exercises WHERE id = $6`,
       [id, newName, slug, orgIdOf(req), req.user.id, req.params.id]
     );

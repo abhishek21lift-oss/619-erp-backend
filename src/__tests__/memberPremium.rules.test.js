@@ -125,10 +125,10 @@ describe('normaliseWorkout', () => {
       notes: null, ...over,
     });
     expect(w.exercises).toEqual([
-      { name: 'Row', notes: null, sets: [set({ weight_kg: 40, reps: 10 })] },
-      { name: 'Plank', notes: null, sets: [set({ duration_seconds: 60 })] },
+      { name: 'Row', exerciseId: null, notes: null, sets: [set({ weight_kg: 40, reps: 10 })] },
+      { name: 'Plank', exerciseId: null, notes: null, sets: [set({ duration_seconds: 60 })] },
       // A carry is a real set on distance alone; load with nothing done is not.
-      { name: "Farmer's Walk", notes: null, sets: [set({ weight_kg: 32, distance_m: 40 })] },
+      { name: "Farmer's Walk", exerciseId: null, notes: null, sets: [set({ weight_kg: 32, distance_m: 40 })] },
     ]);
   });
 

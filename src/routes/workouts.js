@@ -15,6 +15,7 @@ const { shapeError, syncAssignmentEnds } = require('../lib/workoutPlanShape');
 const { retireOthers, retireAssignment, patchAssignment } = require('../modules/pt-os/assignment-lifecycle');
 const { classifyGoal } = require('../modules/pt-os/goal-classification');
 const { findVisibleExercise } = require('../lib/exercise-access');
+const planVersions = require('../modules/pt-os/plan-versions.repository');
 
 // '/api/workouts/exercises' and '/exercises/meta' were here: read-only
 // duplicates of /api/exercises kept for older clients. There are none — the
@@ -180,7 +181,10 @@ const EXERCISE_SELECT = `
 router.get('/plans', auth, requireTrainer, async (req, res, next) => {
   try {
     const { goal, client_id } = req.query;
-    const conds = ['wp.deleted_at IS NULL AND wp.is_active = true'];
+    // Archived plans are hidden by default but still listable, because the
+    // only way back from an archive is a list that can show one.
+    const conds = ['wp.deleted_at IS NULL'];
+    if (req.query.include_archived !== '1') conds.push('wp.is_active = true');
     const params = [];
     let p = 1;
 
@@ -438,9 +442,9 @@ router.get('/plans/:id', auth, requireTrainer, async (req, res, next) => {
     const { rows: planRows } = await pool.query(
       `SELECT wp.* FROM workout_plans wp
         WHERE wp.id = $1 AND wp.deleted_at IS NULL
-          -- An archived version is is_active = false but is still history a
-          -- trainer may open. A deactivated plan is not.
-          AND (wp.is_active = TRUE OR wp.parent_plan_id IS NOT NULL)
+          -- Archived plans stay readable: the list hides them, but a trainer
+          -- must be able to open one to unarchive it. Assignment refuses
+          -- is_active = false, so readable does not mean usable.
         ${tenant.sql ? `AND ${tenant.sql}` : ''}`,
       [req.params.id, ...tenant.params]
     );
@@ -872,8 +876,11 @@ router.put('/plans/:id', auth, requireTrainer, async (req, res, next) => {
         periodization_model = COALESCE($14, periodization_model),
         split_name = COALESCE($15, split_name),
         block_phases = COALESCE($16::jsonb, block_phases),
-        deload_every_weeks = COALESCE($17, deload_every_weeks),
-        deload_intensity_pct = COALESCE($18, deload_intensity_pct),
+        -- Not COALESCE: turning an automatic deload off is a real edit, and
+        -- NULL is how it is off. The flag says the caller sent the field at
+        -- all, so a rename cannot silently clear the cadence.
+        deload_every_weeks = CASE WHEN $19::boolean THEN $17 ELSE deload_every_weeks END,
+        deload_intensity_pct = CASE WHEN $19::boolean THEN $18 ELSE deload_intensity_pct END,
         updated_at = NOW()
       WHERE id = $7 RETURNING *`,
       [d.name || null, d.description ?? null, d.goal ? classifyGoal(d.goal) : null, d.difficulty || null,
@@ -889,7 +896,8 @@ router.put('/plans/:id', auth, requireTrainer, async (req, res, next) => {
        d.periodization_model === 'powerlifting_block' ? 'powerlifting_block' : null,
        d.split_name || null,
        Array.isArray(d.block_phases) && d.block_phases.length ? JSON.stringify(d.block_phases) : null,
-       num(d.deload_every_weeks), num(d.deload_intensity_pct)]
+       num(d.deload_every_weeks), num(d.deload_intensity_pct),
+       Object.prototype.hasOwnProperty.call(d, 'deload_every_weeks')]
     );
 
     if (Array.isArray(d.exercises)) {
@@ -1042,6 +1050,62 @@ router.get('/plans/:id/versions', auth, requireTrainer, async (req, res, next) =
     res.json(rows);
   } catch (err) {
     next(err);
+  }
+});
+
+// GET /api/workouts/plans/:id/versions/:versionId — read one archived state.
+//
+// The list has always been readable; without this a trainer could see that a
+// version existed but not what it said. Scoped through the parent exactly like
+// the list, so a snapshot id from another studio is a 404.
+router.get('/plans/:id/versions/:versionId', auth, requireTrainer, async (req, res, next) => {
+  try {
+    const found = await planVersions.findVersion(req.params.id, req.params.versionId, orgIdOf(req));
+    if (found.missing === 'plan') return res.status(404).json({ error: 'Workout plan not found' });
+    if (found.missing === 'version') return res.status(404).json({ error: 'Version not found' });
+
+    res.json({ ...found.snapshot, week: 1, exercises: found.exercises });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/workouts/plans/:id/versions/:versionId/restore — put an archived
+// prescription back on the live plan.
+//
+// The live plan keeps its id, assignments and clients. Only the prescription
+// moves: header fields that describe the block and the exercise rows. Name,
+// visibility, creator and organization are deliberately left alone — restore
+// is "make the programme say this again", not "undo the plan's identity".
+router.post('/plans/:id/versions/:versionId/restore', auth, requireTrainer, async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const live = await loadEditablePlan(req, req.params.id, client);
+    if (!live || live.parent_plan_id) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Workout plan not found' });
+    }
+
+    const snapshot = await planVersions.findSnapshot(client, req.params.id, req.params.versionId);
+    if (!snapshot) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Version not found' });
+    }
+
+    const plan = await planVersions.restoreSnapshot(client, req.params.id, snapshot);
+
+    if (Number(live.duration_weeks) !== Number(plan.duration_weeks)) {
+      await syncAssignmentEnds(client, req.params.id, live.duration_weeks, plan.duration_weeks, orgIdOf(req));
+    }
+
+    await client.query('COMMIT');
+    res.json({ message: `Restored version ${snapshot.version}`, plan });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    next(err);
+  } finally {
+    client.release();
   }
 });
 
@@ -1377,6 +1441,36 @@ router.put('/plans/:id/days/:day/order', auth, requireTrainer, async (req, res, 
 });
 
 // DELETE /api/workouts/plans/:id
+// POST /api/workouts/plans/:id/archive — hide a programme from the library
+// without ending the clients running it. Delete is the destructive action;
+// archive is the reversible one.
+router.post('/plans/:id/archive', auth, requireTrainer, async (req, res, next) => {
+  try {
+    const plan = await loadEditablePlan(req, req.params.id);
+    if (!plan || plan.parent_plan_id) {
+      return res.status(404).json({ error: 'Workout plan not found' });
+    }
+    await planVersions.setArchived(req.params.id, orgIdOf(req), false);
+    res.json({ message: 'Workout plan archived' });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/workouts/plans/:id/unarchive — put it back in the library.
+router.post('/plans/:id/unarchive', auth, requireTrainer, async (req, res, next) => {
+  try {
+    const plan = await loadEditablePlan(req, req.params.id);
+    if (!plan || plan.parent_plan_id) {
+      return res.status(404).json({ error: 'Workout plan not found' });
+    }
+    await planVersions.setArchived(req.params.id, orgIdOf(req), true);
+    res.json({ message: 'Workout plan restored' });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.delete('/plans/:id', auth, requireTrainer, async (req, res, next) => {
   try {
     const plan = await loadEditablePlan(req, req.params.id);
@@ -1531,7 +1625,7 @@ router.post('/assign', auth, requireTrainer, async (req, res, next) => {
     const tenant = planReadFilter(req, 2);
     const { rows: planRows } = await pool.query(
       `SELECT wp.id, wp.duration_weeks FROM workout_plans wp
-        WHERE wp.id = $1 AND wp.deleted_at IS NULL
+        WHERE wp.id = $1 AND wp.deleted_at IS NULL AND wp.is_active = TRUE
         ${tenant.sql ? `AND ${tenant.sql}` : ''}`,
       [d.workout_plan_id, ...tenant.params]
     );
