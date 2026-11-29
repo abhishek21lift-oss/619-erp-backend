@@ -153,7 +153,7 @@ they are the reasons this code should not be restored as it was:
   transaction across both.
 - the code came from `COUNT(*) + 1`, which is not a sequence: delete one member
   and the next code collides with one that already exists. Now `MAX + 1` over
-  the existing codes, the pattern `src/db/id-gen.js` already documents.
+  the existing codes.
 
 The lock key stayed a single global constant. It would normally be keyed per
 org — `lib/subscription.js` keys its lock by `orgId` for exactly that reason —

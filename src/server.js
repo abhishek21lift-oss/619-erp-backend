@@ -751,9 +751,14 @@ app.use('/api/registrations',     require('./routes/registrations'));
 app.use('/api/auth',              require('./routes/auth'));
 app.use('/api/auth',              require('./routes/auth-google'));
 app.use('/api/auth/webauthn',     require('./routes/auth-webauthn'));
+// Native Android device credentials: fingerprint / strong-face sign-in for the
+// WebView shell. Separate from the WebAuthn router because the ceremony is a
+// plain ECDSA signature over a server challenge, not a FIDO2 assertion.
+app.use('/api/auth/device',       require('./routes/auth-device'));
 app.use('/api/v1/auth',           require('./routes/auth'));
 app.use('/api/v1/auth',           require('./routes/auth-google'));
 app.use('/api/v1/auth/webauthn',  require('./routes/auth-webauthn'));
+app.use('/api/v1/auth/device',    require('./routes/auth-device'));
 app.use('/api/profile',           require('./routes/profile'));
 // Read-only: the caller's own studio's feature flags. Additive — nothing that
 // existed before this route consults it (see lib/features.js).
@@ -933,6 +938,11 @@ app.use('/api/communication',     auth, requireTrainer, ...gate('communication')
 // guard fails open if the check itself errors — a cost control must not be
 // able to take the AI Suite down. See lib/aiQuota.js.
 app.use('/api/ai/knowledge',      userApiLimiter, ...gate('ai_knowledge_base'), aiLimiter, requireAiQuota(), require('./routes/aiKnowledge'));
+// Trainer Copilot context. Resolves identity, tenant, client scope and
+// permissions and returns the typed context object; it runs no model, so it
+// carries no quota guard. The studio gate still refuses a member or an
+// unentitled studio before the resolver can run.
+app.use('/api/ai/copilot',        ...studioGate('ai_suite'), userApiLimiter, require('./modules/copilot/copilot.routes'));
 // Executable actions. Mounted BEFORE routes/ai so /api/ai/actions/* is not
 // swallowed by anything there, and deliberately outside requireAiQuota():
 // these endpoints run no model. Confirming a WhatsApp send must not fail
@@ -1065,6 +1075,9 @@ app.use('/api/automation', userApiLimiter, auth, requireTrainer, require('./modu
 // /api/v1/notifications stays — it backs the notification bell and has a live
 // caller.
 app.use('/api/v1/notifications',  require('./modules/notifications/notifications.routes'));
+// Device registration for push. Auth is inside the router; the body carries a
+// token and nothing else, and the tenant comes from the session.
+app.use('/api/v1/devices',        require('./modules/devices/devices.routes'));
 
 // ────────────────────────
 // 404 + GLOBAL ERROR HANDLER
@@ -1135,7 +1148,12 @@ runMigrationsWithRetry()
       const dbPool = require('./db/pool');
       try {
         const posture = await enforceRlsPostureAtBoot({
-          tenantPool: dbPool,
+          // The raw tenant pool, not the routed export: at boot there is no
+          // request context, so `tenantPool.query` would route to the owner
+          // connection and report `postgres` as the tenant role (F2).
+          tenantPool: dbPool.tenantPoolForDiagnostics
+            ? dbPool.tenantPoolForDiagnostics()
+            : dbPool,
           ownerPool: dbPool.ownerPoolForDiagnostics ? dbPool.ownerPoolForDiagnostics() : null,
           logger,
         });
