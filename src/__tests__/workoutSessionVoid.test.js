@@ -55,7 +55,6 @@ app.use(express.json());
 app.use('/api/pt-os', require('../modules/pt-os/workout-log.routes'));
 
 const find = (re) => mockQueries.find((q) => re.test(q.sql));
-const all = (re) => mockQueries.filter((q) => re.test(q.sql));
 
 beforeEach(() => {
   mockQueries.length = 0;
@@ -116,7 +115,7 @@ describe('POST /workout-log/sessions/:id/void', () => {
 
 describe('POST /workout-log/sessions/:id/reopen', () => {
   it('reopens an approved member session for correction', async () => {
-    mockResponder = (sql, params) => {
+    mockResponder = (sql, _params) => {
       if (/SELECT client_id FROM workout_sessions/.test(sql)) return { rows: [{ client_id: CLIENT }] };
       if (/SELECT \* FROM workout_sessions/.test(sql)) {
         return { rows: [{
