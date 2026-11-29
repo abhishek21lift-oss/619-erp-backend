@@ -25,7 +25,8 @@ const pool = require('../../db/pool');
 const { today } = require('../../lib/appTime');
 const logger = require('../../lib/logger');
 const feedback = require('../session-feedback/feedback.service');
-const { computePrFlags, recomputeAssignmentProgress } = require('../pt-os/workout-log.service');
+const { computePrFlags, recomputeAssignmentProgress, exerciseProgress } = require('../pt-os/workout-log.service');
+const { findVisibleExercise } = require('../../lib/exercise-access');
 
 class TrainingInputError extends Error {
   constructor(message, status = 400, code = null) {
@@ -100,6 +101,10 @@ function normaliseWorkout(body = {}) {
     const prescribedIndex = boundedNumber(x?.prescribed_index, 0, 999, 'Prescribed index', { integer: true });
     return {
       name,
+      // A swapped or added exercise carries the library id the member picked.
+      // Checked against the studio's visible library in writeSessionSets, not
+      // trusted into the foreign key.
+      exerciseId: text(x?.exercise_id, 64),
       notes: text(x?.notes, 1000),
       // Only when the app sends it: the key is absent otherwise, so the shape
       // of a legacy log is unchanged.
@@ -324,7 +329,15 @@ async function writeSessionSets(tx, { clientId, orgId, sessionId, exercises, pre
     : [];
 
   for (const [i, x] of exercises.entries()) {
-    const exerciseId = prescribedIds.get(key(x.name)) ?? idOf.get(key(x.name)) ?? null;
+    let exerciseId = prescribedIds.get(key(x.name)) ?? idOf.get(key(x.name)) ?? null;
+    // A swap names an exercise the prescription never did, so the name cannot
+    // resolve it. The id is client-supplied, so it is checked like every other
+    // exercise id at a trust boundary: shared or this studio, not archived.
+    if (x.exerciseId) {
+      const visible = await findVisibleExercise(x.exerciseId, orgId, tx);
+      if (!visible) throw new TrainingInputError('That exercise is not in your library.', 400, 'UNKNOWN_EXERCISE');
+      exerciseId = visible.id;
+    }
     // The draft carries the position when the app knows it; otherwise the
     // name is matched against the snapshot. An exercise the member added on
     // the day has no prescribed row, which is a fact, not an error.
@@ -383,7 +396,8 @@ async function logMyWorkout(clientId, orgId, userId, body, plans = []) {
     if (w.assignmentId) {
       const { rows } = await tx.query(
         `SELECT id FROM workout_assignments
-          WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND status = 'active'`,
+          WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND status = 'active'
+            AND (end_date IS NULL OR end_date >= CURRENT_DATE)`,
         [w.assignmentId, clientId, orgId],
       );
       assignmentId = rows[0]?.id ?? null;
@@ -624,16 +638,17 @@ function draftSetFromRow(row, kind) {
  * were actually logged, so the member corrects the work rather than retyping
  * it.
  */
-async function reopenMyWorkout({ clientId, orgId, sessionId }) {
+async function reopenMyWorkout({ clientId, orgId, sessionId, allowAnySubmitted = false }) {
   const tx = await pool.connect();
   try {
     await tx.query('BEGIN');
     const { rows } = await tx.query(
       `SELECT * FROM workout_sessions
         WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND source = 'member'
-          AND status = 'completed' AND review_status = 'changes_requested'
+          AND status = 'completed'
+          AND ($4::boolean OR review_status = 'changes_requested')
         FOR UPDATE`,
-      [sessionId, clientId, orgId],
+      [sessionId, clientId, orgId, allowAnySubmitted],
     );
     const session = rows[0];
     if (!session) {
@@ -970,6 +985,7 @@ module.exports = {
   abandonMyWorkout,
   submitMyWorkout,
   reopenMyWorkout,
+  exerciseProgress,
   DAILY_LIMIT,
   mySessionBalance,
 };

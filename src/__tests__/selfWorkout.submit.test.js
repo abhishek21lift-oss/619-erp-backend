@@ -191,3 +191,43 @@ describe('POST /api/me/workouts — the legacy one-shot log', () => {
     expect(insert.params.join(' ')).toContain('Base');
   });
 });
+
+describe('swapped and added exercises', () => {
+  it('stores the library id the member picked, not just the name', async () => {
+    mockResponder = (sql) => {
+      if (/FROM exercises\s+WHERE id = \$1/.test(sql)) return { rows: [{ id: 'ex-swap', name: 'Goblet Squat' }] };
+      return submitResponder(openSession())(sql);
+    };
+
+    await request(app).post('/api/me/workout/sessions/ws1/submit').send({
+      draft: {
+        exercises: [{
+          name: 'Goblet Squat', exercise_id: 'ex-swap',
+          sets: [{ weight_kg: 24, reps: 10 }],
+        }],
+      },
+    }).expect(200);
+
+    const exercise = mockQueries.find((q) => /INSERT INTO workout_session_exercises/.test(q.sql));
+    expect(exercise.params.slice(0, 3)).toEqual(['ws1', 'ex-swap', 'Goblet Squat']);
+  });
+
+  it('refuses an exercise outside the studio library', async () => {
+    mockResponder = (sql) => {
+      if (/FROM exercises\s+WHERE id = \$1/.test(sql)) return { rows: [] };
+      return submitResponder(openSession())(sql);
+    };
+
+    const res = await request(app).post('/api/me/workout/sessions/ws1/submit').send({
+      draft: {
+        exercises: [{
+          name: 'Someone Else\'s Exercise', exercise_id: 'ex-foreign',
+          sets: [{ weight_kg: 20, reps: 10 }],
+        }],
+      },
+    }).expect(400);
+
+    expect(res.body.error.code).toBe('UNKNOWN_EXERCISE');
+    expect(mockQueries.some((q) => /INSERT INTO workout_sets/.test(q.sql))).toBe(false);
+  });
+});

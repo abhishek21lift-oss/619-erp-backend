@@ -250,7 +250,8 @@ async function journey(orgId, clientId) {
                      WHERE g.client_id = c.id AND g.organization_id = c.organization_id) AS has_goal,
             EXISTS (SELECT 1 FROM workout_assignments wa
                      WHERE wa.client_id = c.id AND wa.organization_id = c.organization_id
-                       AND wa.status = 'active') AS has_active_plan
+                       AND wa.status = 'active'
+                       AND (wa.end_date IS NULL OR wa.end_date >= CURRENT_DATE)) AS has_active_plan
        FROM pt_clients c
       WHERE c.id = $1 AND c.organization_id = $2 AND c.deleted_at IS NULL`,
     [clientId, orgId],

@@ -8,7 +8,8 @@
 // here, once.
 
 const pool = require('../../db/pool');
-const { today: studioToday } = require('../../lib/appTime');
+const { today: studioToday, dbDate } = require('../../lib/appTime');
+const { calc1RM } = require('../progress/fitness-scoring');
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -278,7 +279,7 @@ async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseNam
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
       WHERE ws.client_id = $1 AND ws.organization_id = $2 AND ${matchClause}
-        AND s.completed = true AND s.set_type <> 'warmup' ${excludeClause}`,
+        AND s.completed = true AND s.set_type <> 'warmup' AND ws.status <> 'voided' ${excludeClause}`,
     params
   );
   const prev = rows[0] || {};
@@ -439,8 +440,78 @@ async function memberSessionReviewState({ sessionId, orgId }) {
   return rows[0] || null;
 }
 
+/**
+ * Per-session best set + estimated 1RM + volume for one exercise, plus the
+ * cardio equivalents when the exercise was a run rather than a lift.
+ *
+ * Shared by the trainer's analytics screen and the member's progress page so
+ * the two cannot disagree about what "best" means. Strength and cardio are
+ * different charts: a session carries only the shape it recorded.
+ */
+async function exerciseProgress({ clientId, orgId, exerciseId = null, exerciseName = null }, db = pool) {
+  const matchClause = exerciseId
+    ? 'wse.exercise_id = $2'
+    : 'lower(btrim(wse.exercise_name)) = lower(btrim($2))';
+  const matchParam = exerciseId || exerciseName;
+
+  const { rows } = await db.query(
+    `SELECT ws.session_date, s.weight_kg, s.reps,
+            s.duration_seconds, s.distance, s.distance_unit
+       FROM workout_sets s
+       JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
+       JOIN workout_sessions ws ON ws.id = wse.session_id
+      WHERE ws.client_id = $1 AND ${matchClause} AND s.completed = true
+        AND s.set_type <> 'warmup' AND ws.status <> 'voided'
+        AND ws.organization_id = $3
+        AND (s.weight_kg IS NOT NULL AND s.reps IS NOT NULL
+             OR s.duration_seconds IS NOT NULL
+             OR s.distance IS NOT NULL)
+      ORDER BY ws.session_date ASC`,
+    [clientId, matchParam, orgId]
+  );
+
+  const METRES_PER = { m: 1, km: 1000, mile: 1609.344 };
+  const bySession = new Map();
+  for (const r of rows) {
+    // A pg DATE is a Date; String() of it is "Sat Sep 26", which the chart
+    // printed as its axis label.
+    const key = dbDate(r.session_date);
+    if (!bySession.has(key)) bySession.set(key, []);
+    bySession.get(key).push(r);
+  }
+
+  return Array.from(bySession.entries()).map(([session_date, sets]) => {
+    const strength = sets.filter((r) => r.weight_kg != null && r.reps != null);
+    const cardio = sets.filter((r) => r.duration_seconds != null || r.distance != null);
+    const out = { session_date };
+
+    if (strength.length) {
+      const volume = strength.reduce((sum, r) => sum + Number(r.weight_kg) * Number(r.reps), 0);
+      const best = strength.reduce((b, r) => (b == null || Number(r.weight_kg) > Number(b.weight_kg) ? r : b), null);
+      Object.assign(out, {
+        best_weight: Number(best.weight_kg),
+        best_reps: Number(best.reps),
+        est_1rm: calc1RM(Number(best.weight_kg), Number(best.reps), 'epley'),
+        volume: Math.round(volume * 100) / 100,
+      });
+    }
+
+    if (cardio.length) {
+      const bestDuration = Math.max(...cardio.map((r) => Number(r.duration_seconds) || 0));
+      const metres = cardio
+        .filter((r) => r.distance != null)
+        .map((r) => Number(r.distance) * (METRES_PER[r.distance_unit] ?? 1));
+      if (bestDuration > 0) out.best_duration_seconds = bestDuration;
+      if (metres.length) out.best_distance_m = Math.round(Math.max(...metres));
+    }
+
+    return out;
+  });
+}
+
 module.exports = {
   recomputeAssignmentProgress, computePrFlags, startSession, closeStaleSessions,
+  exerciseProgress,
   savePrescriptionSnapshot,
   abandonEmptyStaleSessions, getSessionState, ensureSessionWritable, SessionStartError,
   pendingMemberReviews, reviewMemberSession, memberSessionReviewState,

@@ -453,6 +453,37 @@ async function expireEndedTerms({ today = studioToday() } = {}) {
 }
 
 /**
+ * expireEndedAssignments — close a programme whose end date has passed.
+ *
+ * end_date was written when the block was assigned and never read again. An
+ * eight-week plan assigned in October stayed `active` in December, so the
+ * trainer's analytics screen kept reporting it as the current programme and
+ * counted every day after the block as a missed session. The member app was
+ * already right (it checks isLive); the trainer-side reads were not.
+ *
+ * The end date is the LAST day of the block, so a block ending today is still
+ * live today. Only `active` rows move; paused, completed and cancelled are
+ * left alone, and the row keeps its history.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.today] 'YYYY-MM-DD'; defaults to the studio's today
+ * @returns {Promise<number>} assignments completed
+ */
+async function expireEndedAssignments({ today = studioToday() } = {}) {
+  const { rowCount } = await pool.query(
+    `UPDATE workout_assignments
+        SET status = 'completed',
+            retired_at = COALESCE(retired_at, NOW()),
+            retire_reason = COALESCE(retire_reason, 'plan ended'),
+            updated_at = NOW()
+      WHERE status = 'active'
+        AND end_date IS NOT NULL AND end_date < $1::date`,
+    [today]
+  );
+  return rowCount || 0;
+}
+
+/**
  * getTodayRoster — THE canonical answer to "who is training today".
  *
  * One rule, one query, two callers: GET /workout-log/today serialises it
@@ -699,6 +730,7 @@ async function getTodayRoster({ date, scope = {} } = {}) {
          SELECT s.id, s.status
            FROM workout_sessions s
           WHERE s.client_id = r.client_id AND s.session_date = $1::date
+            AND s.status <> 'voided'
           ORDER BY (s.status = 'in_progress') DESC, s.created_at DESC
           LIMIT 1
        ) ws ON TRUE
@@ -1369,6 +1401,7 @@ async function getTransformations(scope = {}) {
 module.exports = {
   syncClientAssignments,
   expireEndedTerms,
+  expireEndedAssignments,
   getTodayRoster,
   getBalanceSheet,
   getActiveClients,

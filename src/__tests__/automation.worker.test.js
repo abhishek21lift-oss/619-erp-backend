@@ -11,10 +11,18 @@ const mockRunRecovery = jest.fn();
 jest.mock('../modules/automation/automation.sweep', () => ({ runSweep: (...a) => mockRunSweep(...a) }));
 jest.mock('../modules/automation/automation.recovery', () => ({ runRecovery: (...a) => mockRunRecovery(...a) }));
 const mockExpire = jest.fn();
-jest.mock('../modules/pt-os/pt-os.service', () => ({ expireEndedTerms: (...a) => mockExpire(...a) }));
+const mockExpireAssignments = jest.fn();
+jest.mock('../modules/pt-os/pt-os.service', () => ({
+  expireEndedTerms: (...a) => mockExpire(...a),
+  expireEndedAssignments: (...a) => mockExpireAssignments(...a),
+}));
 const mockRunReminders = jest.fn();
 jest.mock('../modules/pt-os/session-reminders', () => ({
   runSessionReminders: (...a) => mockRunReminders(...a),
+}));
+const mockRunWorkoutReminders = jest.fn();
+jest.mock('../modules/pt-os/workout-reminders', () => ({
+  runWorkoutReminders: (...a) => mockRunWorkoutReminders(...a),
 }));
 const mockRunFeedbackReminders = jest.fn();
 jest.mock('../modules/session-feedback/feedback-reminders', () => ({
@@ -39,6 +47,8 @@ beforeEach(() => {
   mockRunRecovery.mockResolvedValue({ orgs: 1, requeued: 2 });
   mockUpsert.mockResolvedValue({});
   mockExpire.mockResolvedValue({ expired: 0, paused: 0, clientIds: [] });
+  mockExpireAssignments.mockResolvedValue(0);
+  mockRunWorkoutReminders.mockResolvedValue({ scanned: 0, sent: 0, skipped: 0 });
   mockRunReminders.mockResolvedValue({ sent: 0, skipped: 0 });
   mockRunFeedbackReminders.mockResolvedValue({ scanned: 0, sent: 0, skipped: 0 });
   mockRunAutoCheckout.mockResolvedValue({ closed: 0, orgs: 0 });
@@ -88,9 +98,10 @@ describe('cron registration', () => {
     expect(ids).toEqual([
       worker.SWEEP_JOB_ID, worker.RECOVERY_JOB_ID,
       worker.TERM_EXPIRY_JOB_ID, worker.SESSION_REMINDERS_JOB_ID,
+      worker.WORKOUT_REMINDERS_JOB_ID,
       worker.FEEDBACK_REMINDERS_JOB_ID, worker.AUTO_CHECKOUT_JOB_ID,
     ]);
-    expect(new Set(ids).size).toBe(6);
+    expect(new Set(ids).size).toBe(7);
     // Distinct ids, or the second upsert would overwrite the first and one of
     // the two passes would simply stop existing.
     expect(worker.SWEEP_JOB_ID).not.toBe(worker.RECOVERY_JOB_ID);
@@ -101,7 +112,7 @@ describe('cron registration', () => {
     // under a name processSweepJob does not handle throws on every fire.
     await worker.scheduleAutomationSweep();
     const names = mockUpsert.mock.calls.map(([, , opts]) => opts.name);
-    expect(names).toEqual(['daily', 'recovery', 'term-expiry', 'session-reminders', 'feedback-reminders', 'auto-checkout']);
+    expect(names).toEqual(['daily', 'recovery', 'term-expiry', 'session-reminders', 'workout-reminders', 'feedback-reminders', 'auto-checkout']);
     for (const name of names) {
       await expect(worker.processSweepJob({ name })).resolves.toBeDefined();
     }
@@ -153,11 +164,13 @@ describe('cron registration', () => {
 // the transition (pt-os.service expireEndedTerms), so it has to be both
 // registered and routed, or ended clients stay active forever again.
 describe('PT term expiry', () => {
-  test('the term-expiry job runs the expiry pass and nothing else', async () => {
+  test('the term-expiry job closes ended programmes too', async () => {
     mockExpire.mockResolvedValue({ expired: 2, paused: 1, clientIds: ['a', 'b'] });
+    mockExpireAssignments.mockResolvedValue(4);
     const out = await worker.processSweepJob({ name: 'term-expiry' });
     expect(mockExpire).toHaveBeenCalledTimes(1);
-    expect(out.expired).toBe(2);
+    expect(mockExpireAssignments).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({ expired: 2, assignmentsEnded: 4 });
     expect(mockRunSweep).not.toHaveBeenCalled();
     expect(mockRunRecovery).not.toHaveBeenCalled();
   });

@@ -75,6 +75,14 @@ describe('GET /workout-log/analytics', () => {
     expect(planSql).not.toMatch(/wp\.sessions_per_week/);
   });
 
+  it('ignores a programme whose end date has passed', async () => {
+    // status = 'active' is not enough: end_date is the last day of the block.
+    // A finished block left active made every day after it look missed.
+    await request(app()).get('/api/pt-os/workout-log/analytics?client_id=c-1').expect(200);
+    const planSql = find(/FROM workout_assignments wa/);
+    expect(planSql).toMatch(/wa\.end_date IS NULL OR wa\.end_date >= \$3::date/);
+  });
+
   it('reports no adherence at all when the client has no active programme', async () => {
     // 0% would read as a client who never turns up. There is simply nothing to
     // be adherent to.

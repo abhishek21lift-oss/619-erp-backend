@@ -390,7 +390,7 @@ async function mySessions(clientId, orgId, { limit = 30 } = {}) {
     `SELECT id, session_date, program_name, workout_day, duration_minutes, status, source,
             review_status, review_feedback, prescribed
        FROM workout_sessions
-      WHERE client_id = $1 AND organization_id = $2
+      WHERE client_id = $1 AND organization_id = $2 AND status <> 'voided'
       ORDER BY session_date DESC, created_at DESC
       LIMIT $3`,
     [clientId, orgId, limit],
@@ -716,8 +716,9 @@ async function myAchievements(clientId, orgId) {
          JOIN workout_session_exercises e ON e.session_id = ws.id
          JOIN workout_sets s ON s.session_exercise_id = e.id
         WHERE ws.client_id = $1 AND ws.organization_id = $2
-          -- An abandoned log (migration 220) was never a workout.
-          AND ws.status <> 'abandoned'`,
+          -- An abandoned log (migration 220) was never a workout; a voided
+          -- one was removed by the trainer (migration 295).
+          AND ws.status NOT IN ('abandoned', 'voided')`,
       [clientId, orgId],
     ),
     // Heaviest completed set per exercise; ties go to more reps, then the

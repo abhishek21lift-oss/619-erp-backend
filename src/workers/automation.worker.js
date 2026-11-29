@@ -31,8 +31,9 @@ const logger = require('../lib/logger');
 const redis = require('../lib/redis');
 const { runSweep } = require('../modules/automation/automation.sweep');
 const { runRecovery } = require('../modules/automation/automation.recovery');
-const { expireEndedTerms } = require('../modules/pt-os/pt-os.service');
+const { expireEndedTerms, expireEndedAssignments } = require('../modules/pt-os/pt-os.service');
 const { runSessionReminders } = require('../modules/pt-os/session-reminders');
+const { runWorkoutReminders } = require('../modules/pt-os/workout-reminders');
 const { runFeedbackReminders } = require('../modules/session-feedback/feedback-reminders');
 const { runAutoCheckout } = require('../modules/attendance/auto-checkout');
 
@@ -40,6 +41,7 @@ const SWEEP_JOB_ID = 'automation-daily-sweep';
 const RECOVERY_JOB_ID = 'automation-orphan-recovery';
 const TERM_EXPIRY_JOB_ID = 'pt-term-expiry';
 const SESSION_REMINDERS_JOB_ID = 'pt-session-reminders';
+const WORKOUT_REMINDERS_JOB_ID = 'pt-workout-reminders';
 const FEEDBACK_REMINDERS_JOB_ID = 'pt-feedback-reminders';
 const AUTO_CHECKOUT_JOB_ID = 'attendance-auto-checkout';
 
@@ -96,6 +98,15 @@ const DEFAULT_TERM_EXPIRY_CRON = '5 * * * *';
 const DEFAULT_SESSION_REMINDERS_CRON = '*/15 * * * *';
 
 /**
+ * When the "workout today" nudge runs.
+ *
+ * 01:30 UTC = 07:00 IST, before the working day. One pass a day is enough
+ * because the notification's ref_id is the date; a late run still lands the
+ * same morning.
+ */
+const DEFAULT_WORKOUT_REMINDERS_CRON = '30 1 * * *';
+
+/**
  * When the pending-feedback nudge runs.
  *
  * Once a day, after the automation sweep, so a client is never woken by it.
@@ -109,12 +120,23 @@ async function processSweepJob(job) {
   if (job.name === 'recovery') return runRecovery();
   if (job.name === 'term-expiry') {
     const out = await expireEndedTerms();
-    logger.info({ expired: out.expired, paused: out.paused }, 'pt term expiry completed');
-    return out;
+    // A programme can end before the client's PT term does. Same daily pass:
+    // both are "this stopped being live", and one scheduler is enough.
+    const assignmentsEnded = await expireEndedAssignments();
+    logger.info(
+      { expired: out.expired, paused: out.paused, assignmentsEnded },
+      'pt term expiry completed'
+    );
+    return { ...out, assignmentsEnded };
   }
   if (job.name === 'session-reminders') {
     const out = await runSessionReminders();
     logger.info({ sent: out.sent, skipped: out.skipped }, 'pt session reminders completed');
+    return out;
+  }
+  if (job.name === 'workout-reminders') {
+    const out = await runWorkoutReminders();
+    logger.info({ scanned: out.scanned, sent: out.sent, skipped: out.skipped }, 'workout reminders completed');
     return out;
   }
   if (job.name === 'feedback-reminders') {
@@ -241,6 +263,18 @@ async function scheduleAutomationSweep() {
     }
   ), 5000);
 
+  const workoutRemindersCron = process.env.PT_WORKOUT_REMINDERS_CRON || DEFAULT_WORKOUT_REMINDERS_CRON;
+  await withTimeout(automationSweepQueue.upsertJobScheduler(
+    WORKOUT_REMINDERS_JOB_ID,
+    { pattern: workoutRemindersCron },
+    {
+      name: 'workout-reminders',
+      data: {},
+      // One notification per member per date, so tomorrow is the retry.
+      opts: { attempts: 1, removeOnComplete: true, removeOnFail: true },
+    }
+  ), 5000);
+
   const feedbackCron = process.env.PT_FEEDBACK_REMINDERS_CRON || DEFAULT_FEEDBACK_REMINDERS_CRON;
   await withTimeout(automationSweepQueue.upsertJobScheduler(
     FEEDBACK_REMINDERS_JOB_ID,
@@ -267,12 +301,13 @@ async function scheduleAutomationSweep() {
     }
   ), 5000);
 
-  logger.info({ cron, recoveryCron, termExpiryCron, remindersCron, feedbackCron, autoCheckoutCron }, 'automation sweep cron scheduled');
+  logger.info({ cron, recoveryCron, termExpiryCron, remindersCron, workoutRemindersCron, feedbackCron, autoCheckoutCron }, 'automation sweep cron scheduled');
   return {
     sweep: { jobSchedulerId: SWEEP_JOB_ID },
     recovery: { jobSchedulerId: RECOVERY_JOB_ID },
     termExpiry: { jobSchedulerId: TERM_EXPIRY_JOB_ID },
     sessionReminders: { jobSchedulerId: SESSION_REMINDERS_JOB_ID },
+    workoutReminders: { jobSchedulerId: WORKOUT_REMINDERS_JOB_ID },
     feedbackReminders: { jobSchedulerId: FEEDBACK_REMINDERS_JOB_ID },
     autoCheckout: { jobSchedulerId: AUTO_CHECKOUT_JOB_ID },
     jobSchedulerId: SWEEP_JOB_ID,
@@ -303,12 +338,14 @@ module.exports = {
   RECOVERY_JOB_ID,
   TERM_EXPIRY_JOB_ID,
   SESSION_REMINDERS_JOB_ID,
+  WORKOUT_REMINDERS_JOB_ID,
   FEEDBACK_REMINDERS_JOB_ID,
   AUTO_CHECKOUT_JOB_ID,
   DEFAULT_SWEEP_CRON,
   DEFAULT_RECOVERY_CRON,
   DEFAULT_TERM_EXPIRY_CRON,
   DEFAULT_SESSION_REMINDERS_CRON,
+  DEFAULT_WORKOUT_REMINDERS_CRON,
   DEFAULT_FEEDBACK_REMINDERS_CRON,
   DEFAULT_AUTO_CHECKOUT_CRON,
 };
