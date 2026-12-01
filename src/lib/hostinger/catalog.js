@@ -904,11 +904,6 @@ function has(id) {
   return !!get(id);
 }
 
-/** Operations of one group, as [id, operation] pairs. */
-function byGroup(group) {
-  return Object.entries(OPERATIONS).filter(([, op]) => op.group === group);
-}
-
 /**
  * The catalogue as the browser and the AI may see it.
  *
@@ -965,6 +960,5 @@ module.exports = {
   s: { intId, queryBool, csvList, domainName, accountUser, projectName, subscriptionId, uuid, filePath },
   get,
   has,
-  byGroup,
   describe,
 };

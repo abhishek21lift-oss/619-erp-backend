@@ -1,8 +1,8 @@
 // src/middleware/validate.js
 // Request validation using Zod schemas.
 // Usage:
-//   router.post('/clients', validate(clientSchemas.create), handler);
-//   router.put('/clients/:id', validate(clientSchemas.update), handler);
+//   router.post('/payments', validate(paymentSchemas.create), handler);
+//   router.post('/auth/login', validate(authSchemas.login), handler);
 
 const logger = require('../lib/logger');
 
