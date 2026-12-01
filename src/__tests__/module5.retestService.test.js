@@ -23,6 +23,7 @@ jest.mock('../modules/progress/retests.repo', () => ({
 
 const repo = require('../modules/progress/retests.repo');
 const service = require('../modules/progress/retests.service');
+const { todayInZone } = require('../modules/progress/retest-scheduling');
 
 const ASSESSMENT = {
   id: 'a1', assessment_date: '2026-01-31', assessment_type: 'initial',
@@ -176,12 +177,16 @@ describe('Module 5 re-test service', () => {
   });
 
   it('returns the stored rescheduled state, not a new row', async () => {
+    // A fixed date was "today" when written, then became the past at the next
+    // studio midnight while the UTC CI clock still said yesterday — the
+    // service correctly refused it. Compute the studio's future instead.
+    const future = todayInZone('Asia/Kolkata', new Date(Date.now() + 7 * 86400000));
     repo.reschedule.mockResolvedValue({
-      id: 's1', scheduled_date: '2026-12-01', status: 'rescheduled',
+      id: 's1', scheduled_date: future, status: 'rescheduled',
       rescheduled_from: '2026-10-01',
     });
-    const out = await service.reschedule('org-1', 'client-1', 's1', { scheduledDate: '2026-12-01', reason: 'Travel' });
-    expect(out).toMatchObject({ id: 's1', status: 'rescheduled', scheduled_date: '2026-12-01' });
+    const out = await service.reschedule('org-1', 'client-1', 's1', { scheduledDate: future, reason: 'Travel' });
+    expect(out).toMatchObject({ id: 's1', status: 'rescheduled', scheduled_date: future });
   });
 
   it('reports the live state for the open cycle inside history', async () => {
