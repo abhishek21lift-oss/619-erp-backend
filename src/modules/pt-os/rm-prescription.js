@@ -71,17 +71,9 @@ function prescribeStrengthLoad(params) {
   return { sets, reps, rpe, rir, restSeconds, intensityPct1RM, notes: notes.join(' ') };
 }
 
-function warmupSetsFor() {
-  return [
-    { sets: 1, reps: '5', loadPct: 50 },
-    { sets: 1, reps: '3', loadPct: 70 },
-  ];
-}
-
 module.exports = {
   rmRangeForExperience,
   experienceFromTrainingAge,
   prescribeStrengthLoad,
-  warmupSetsFor,
   RM_RANGES,
 };

@@ -321,23 +321,6 @@ async function clientLimitStatus(orgId, client = pool) {
   };
 }
 
-// ── Trial ────────────────────────────────────────────────────────────────────
-// Start (or restart) a studio's free trial. Called at studio creation.
-async function startTrial(orgId, days = TRIAL_DAYS, actor = null) {
-  await pool.query(
-    `UPDATE organizations
-        SET subscription_status = 'trial',
-            trial_ends_at = now() + ($2 || ' days')::interval,
-            current_period_start = NULL,
-            current_period_end = NULL,
-            cancelled_at = NULL,
-            updated_at = now()
-      WHERE id = $1`,
-    [orgId, String(days)]
-  );
-  await logEvent(pool, orgId, 'trial_started', { days }, actor);
-}
-
 // ── Activation / renewal (records a payment and activates the studio) ─────────
 // opts: { amount_inr?, method?, reference?, notes?, periodMonths?, actor }
 // Founder club: the first 20 studios to activate become permanent Founder
@@ -894,7 +877,6 @@ module.exports = {
   planChangePrice,
   quote,
   logEvent,
-  startTrial,
   clientLimitStatus,
   activate,
   freeze,

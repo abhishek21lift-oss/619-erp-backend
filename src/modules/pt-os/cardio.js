@@ -231,11 +231,6 @@ function validateRestingHeartRate(restingHeartRate) {
   return null;
 }
 
-function validateMaxHeartRate(maxHeartRate) {
-  if (!isPositiveFinite(maxHeartRate)) return 'Max heart rate must be a positive number.';
-  return null;
-}
-
 function validateMeasuredMaxHeartRate(measuredMaxHeartRate, restingHeartRate) {
   if (!isPositiveFinite(measuredMaxHeartRate)) return 'Measured max heart rate must be a positive number.';
   if (isPositiveFinite(restingHeartRate) && measuredMaxHeartRate <= restingHeartRate) {
@@ -773,7 +768,6 @@ module.exports = {
   formatIntensityPercent,
   validateAge,
   validateRestingHeartRate,
-  validateMaxHeartRate,
   validateMeasuredMaxHeartRate,
   validateIntensityFraction,
   validateFrequencyPerWeek,

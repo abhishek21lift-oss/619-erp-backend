@@ -364,7 +364,6 @@ module.exports = {
   MAX_CONSECUTIVE_SKIPS,
   // Test seams.
   _originAllowed: originAllowed,
-  _stillAuthorized: stillAuthorized,
   _revalidateAll: revalidateAll,
   _isLooping: () => loopRunning,
   _clientCount: () => liveClients().length,
