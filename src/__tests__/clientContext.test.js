@@ -389,7 +389,9 @@ describe('screening the exercises a plan actually named', () => {
     const out = await screenPlanExercises(['Leg Press (Legs)'], {
       orgId: 'org-1', screen: screenFor(null),
     });
-    expect(out.get('leg press legs')).toMatchObject({ name: 'Leg Press', verdict: 'allow' });
+    expect(out.get('leg press legs')).toMatchObject({
+      name: 'Leg Press', verdict: 'allow', movement_pattern: 'General', target_muscle: 'Quadriceps',
+    });
   });
 
   it('does not let a qualifier ride in as if it were the muscle group', async () => {
@@ -589,6 +591,9 @@ describe('the studio\'s own volume ranges', () => {
     // studio's range reached the engine.
     expect(twin.rules.volume.below).toEqual(['Lats']);
     expect(twin.rules.volume.muscles[0]).toMatchObject({ muscle: 'Lats', mev_sets: 10 });
+    // The audit checks the plan against the same ranges, so the twin has to
+    // carry them out as well as use them internally.
+    expect(twin.landmarks.get('Lats')).toEqual({ mev_sets: 10, mrv_sets: 25 });
   });
 });
 

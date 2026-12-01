@@ -1648,7 +1648,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
           ...planAlternatives(candidate).map((a) => a.name)],
         { orgId: org, screen: twin.rules },
       );
-      return auditPlan(candidate, { screened, requested });
+      return auditPlan(candidate, { screened, requested, landmarks: twin.landmarks });
     };
 
     let audit = await auditWith(plan);
