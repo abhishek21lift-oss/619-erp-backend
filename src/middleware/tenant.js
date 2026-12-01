@@ -36,22 +36,6 @@ function resolveOrgId(req) {
   return orgId;
 }
 
-// Express guard: attaches req.orgId for downstream handlers. Refuses any
-// request that has no tenant — including a platform operator, who has no
-// business on a route that mounts this.
-function tenantContext(req, res, next) {
-  try {
-    const orgId = resolveOrgId(req);
-    if (!orgId) {
-      return res.status(403).json({ error: { code: 'NO_TENANT', message: 'No organization context for this account' } });
-    }
-    req.orgId = orgId;
-    next();
-  } catch (err) {
-    res.status(err.status || 403).json({ error: { code: err.code || 'NO_TENANT', message: err.message } });
-  }
-}
-
 // Express guard: platform super-admin only (the Command Center).
 function requireSuperAdmin(req, res, next) {
   if (!isSuperAdmin(req)) {
@@ -85,4 +69,4 @@ async function requireSuperAdminMfa(req, res, next) {
   });
 }
 
-module.exports = { isSuperAdmin, resolveOrgId, tenantContext, requireSuperAdmin, requireSuperAdminMfa };
+module.exports = { isSuperAdmin, resolveOrgId, requireSuperAdmin, requireSuperAdminMfa };

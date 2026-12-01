@@ -60,7 +60,6 @@
     "qrcode": "^1.5.4",
     "rate-limit-redis": "^6.0.2",
     "razorpay": "^2.9.8",
-    "read-excel-file": "^9.3.14",
     "redis": "^6.3.1",
     "resend": "^6.37.0",
     "ws": "^8.22.1",
@@ -76,6 +75,7 @@
   },
   "overrides": {
     "brace-expansion": "^5.0.9",
+    "cross-spawn": "^7.1.2",
     "follow-redirects": "^1.16.2",
     "protobufjs": "^8.7.1",
     "sharp": "^0.35.5",

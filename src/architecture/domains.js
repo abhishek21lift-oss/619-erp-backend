@@ -543,19 +543,6 @@ function allTables() {
   return [...OWNER_OF.keys()].sort();
 }
 
-/**
- * Tables whose tenancy matches one model — `derived` being the one that
- * matters, because those are the tables whose RLS policy needs a parent walk
- * and whose parent walk a column-only sweep silently removes.
- */
-function tablesByTenancy(model) {
-  const out = [];
-  for (const spec of Object.values(DOMAINS)) {
-    if (spec.tenancy === model) out.push(...spec.tables);
-  }
-  return out.sort();
-}
-
 function legacyTables() {
   const out = [];
   for (const spec of Object.values(DOMAINS)) {
@@ -613,7 +600,6 @@ module.exports = {
   DOMAINS,
   ownerOf,
   allTables,
-  tablesByTenancy,
   legacyTables,
   findCycles,
   danglingDependencies,

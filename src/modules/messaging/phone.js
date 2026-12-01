@@ -47,8 +47,6 @@
 // it, and inventing a silent per-org default would reintroduce the same class
 // of bug this file removes.
 
-const logger = require('../../lib/logger');
-
 /** Country code to assume for a number written without one. Digits, no '+'. */
 const DEFAULT_COUNTRY_CODE =
   String(process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || '91').replace(/\D/g, '');
@@ -145,26 +143,8 @@ function toE164(raw, options = {}) {
   return { ok: false, reason: 'unrecognised_format' };
 }
 
-/**
- * The same rule, for a caller that wants a string or nothing.
- *
- * Logs the rejection at warn. A number this cannot resolve is a data problem
- * in a studio's client list, and it is worth one line saying which shape it
- * was — never the number itself, which is a client's personal contact detail.
- */
-function toE164OrNull(raw, options = {}) {
-  const result = toE164(raw, options);
-  if (result.ok) return result.e164;
-  logger.warn(
-    { reason: result.reason, digit_count: String(raw ?? '').replace(/\D/g, '').length },
-    'whatsapp_recipient_not_e164'
-  );
-  return null;
-}
-
 module.exports = {
   toE164,
-  toE164OrNull,
   DEFAULT_COUNTRY_CODE,
   NATIONAL_NUMBER_LENGTH,
 };
