@@ -434,6 +434,97 @@ describe('completeness', () => {
   });
 });
 
+describe('goal alignment', () => {
+  // The library fields the audit needs to judge balance. `screenedMap` above
+  // stays as it is: the safety tests are about verdicts, not shape.
+  const shapeMap = (entries) => new Map(entries.map(([name, pattern, muscle, verdict = 'allow']) => [
+    normaliseName(name),
+    { name, verdict, reasons: [], movement_pattern: pattern, target_muscle: muscle },
+  ]));
+
+  const LOWER = [
+    ['Back Squat', 'Squat', 'Quadriceps'],
+    ['Romanian Deadlift', 'Hinge', 'Hamstrings'],
+  ];
+  const UPPER = [
+    ['Bench Press', 'Horizontal Push', 'Chest'],
+    ['Barbell Row', 'Horizontal Pull', 'Back'],
+    ['Plank', 'Anti-Extension', 'Abdominals'],
+  ];
+  const ALIGNED = shapeMap([...LOWER, ...UPPER]);
+
+  const shapePlan = (rows, sets = {}) => plan({
+    goal: 'general_fitness',
+    weekly_schedule: {
+      Monday: {
+        name: 'Lower',
+        focus: 'Legs',
+        exercises: rows.slice(0, 2).map(([name]) => ex({ name, sets: sets[name] ?? 4 })),
+      },
+      Thursday: {
+        name: 'Upper',
+        focus: 'Chest',
+        exercises: rows.slice(2).map(([name]) => ex({ name, sets: sets[name] ?? 4 })),
+      },
+    },
+  });
+
+  it('accepts a plan that covers the goal\'s patterns', () => {
+    const a = auditPlan(shapePlan([...LOWER, ...UPPER]), { screened: ALIGNED, requested: REQUESTED });
+    expect(a.violations.filter((v) => v.rule === 'pattern_coverage')).toEqual([]);
+  });
+
+  it('reports the patterns the plan never trains, without spending a revision', () => {
+    const rows = [
+      ['Back Squat', 'Squat', 'Quadriceps'],
+      ['Leg Press', 'Squat', 'Quadriceps'],
+      ['Hack Squat', 'Squat', 'Quadriceps'],
+      ['Front Squat', 'Squat', 'Quadriceps'],
+      ['Bulgarian Split Squat', 'Squat', 'Quadriceps'],
+    ];
+    const a = auditPlan(shapePlan(rows), { screened: shapeMap(rows), requested: REQUESTED });
+    const finding = a.violations.find((v) => v.rule === 'pattern_coverage');
+    expect(finding).toMatchObject({ severity: SEVERITY.MINOR });
+    expect(finding.detail).toContain('Horizontal Push');
+    expect(finding.detail).toContain('Hinge');
+    expect(a.needs_revision).toBe(false);
+  });
+
+  it('stays silent when the plan is shorter than the shape it is judged against', () => {
+    // Five patterns cannot fit in two slots; a missing-pattern finding there
+    // would be arithmetic, not a fact about the programme.
+    const rows = [['Back Squat', 'Squat', 'Quadriceps'], ['Bench Press', 'Horizontal Push', 'Chest']];
+    const a = auditPlan(shapePlan(rows), { screened: shapeMap(rows), requested: REQUESTED });
+    expect(a.violations.filter((v) => v.rule === 'pattern_coverage')).toEqual([]);
+  });
+
+  it('flags weekly volume below the studio\'s minimum and above its ceiling', () => {
+    const landmarks = new Map([['Chest', { mev_sets: 8, mrv_sets: 22 }]]);
+
+    const low = auditPlan(shapePlan([...LOWER, ...UPPER], { 'Bench Press': 4 }), {
+      screened: ALIGNED, requested: REQUESTED, landmarks,
+    });
+    const below = low.violations.find((v) => v.rule === 'volume_below_mev');
+    expect(below).toMatchObject({ severity: SEVERITY.MINOR });
+    expect(below.detail).toContain('4 weekly sets');
+
+    const high = auditPlan(shapePlan([...LOWER, ...UPPER], { 'Bench Press': 30 }), {
+      screened: ALIGNED, requested: REQUESTED, landmarks,
+    });
+    const above = high.violations.find((v) => v.rule === 'volume_above_mrv');
+    expect(above).toMatchObject({ severity: SEVERITY.MAJOR });
+    // Informational: a volume opinion is not worth another generation.
+    expect(high.needs_revision).toBe(false);
+  });
+
+  it('says nothing about volume when the studio has set no ranges', () => {
+    const a = auditPlan(shapePlan([...LOWER, ...UPPER], { 'Bench Press': 4 }), {
+      screened: ALIGNED, requested: REQUESTED,
+    });
+    expect(a.violations.filter((v) => v.rule.startsWith('volume_'))).toEqual([]);
+  });
+});
+
 describe('the revision instruction', () => {
   it('names the exact change, never "improve the plan"', () => {
     const screened = screenedMap([

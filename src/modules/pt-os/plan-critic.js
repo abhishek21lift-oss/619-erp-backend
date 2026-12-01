@@ -52,9 +52,25 @@
 // treated as safe. That list is the honest cost of refusing to guess, and it
 // is smaller than the cost of guessing wrong once.
 
+const { GOAL_SHAPE, DEFAULT_SHAPE } = require('./goal-shapes');
+const { classifyGoal } = require('./goal-classification');
+
 /** How bad a violation is, worst first. Only `critical` forces a revision. */
 const SEVERITY = Object.freeze({ CRITICAL: 'critical', MAJOR: 'major', MINOR: 'minor' });
 const SEVERITY_RANK = Object.freeze({ critical: 3, major: 2, minor: 1 });
+
+/**
+ * "Core" is a family in the library, not a movement_pattern value: the
+ * endurance shape names it, and no exercise row carries it.
+ */
+const PATTERN_FAMILY = Object.freeze({
+  Core: ['Anti-Extension', 'Trunk Flexion', 'Rotation'],
+});
+
+function patternCovered(pattern, covered) {
+  if (covered.has(normaliseName(pattern))) return true;
+  return (PATTERN_FAMILY[pattern] || []).some((p) => covered.has(normaliseName(p)));
+}
 
 /**
  * Prescription types that owe sets and reps.
@@ -197,8 +213,11 @@ function owesSetsReps(ex) {
  *        dozen rows retrieved for the prompt — those cover a fraction of what
  *        a model may name.
  * @param {object=} input.requested  { training_days, duration_weeks }
+ * @param {Map<string, object>=} input.landmarks
+ *        The studio's weekly set ranges, title-cased muscle → { mev_sets, mrv_sets }.
+ *        Absent means the studio has set none, and volume is not judged.
  */
-function auditPlan(plan, { screened = new Map(), requested = {} } = {}) {
+function auditPlan(plan, { screened = new Map(), requested = {}, landmarks = new Map() } = {}) {
   const violations = [];
   const exercises = planExercises(plan);
   const unverified = [];
@@ -392,6 +411,73 @@ function auditPlan(plan, { screened = new Map(), requested = {} } = {}) {
       rule: 'no_progression',
       detail: 'the block never says what changes week to week',
     });
+  }
+
+  // ── Alignment: the shapes and ranges the deterministic generator uses ────
+  //
+  // Without this, "balanced" means one thing when the generator writes the
+  // session and another when the model does. Both checks are informational —
+  // they never earn a revision, because a second generation is spent on facts
+  // (an excluded exercise, a wrong day count), not on an opinion about
+  // balance.
+  const goal = classifyGoal(plan?.goal);
+  const shape = GOAL_SHAPE[goal] || DEFAULT_SHAPE;
+  const known = exercises
+    .map((ex) => screened.get(normaliseName(ex.name)))
+    .filter((hit) => hit?.movement_pattern);
+
+  if (exercises.length >= shape.mainCount && known.length) {
+    const covered = new Set(known.map((hit) => normaliseName(hit.movement_pattern)));
+    const missing = shape.patterns.filter((p) => !patternCovered(p, covered));
+    if (missing.length) {
+      violations.push({
+        severity: SEVERITY.MINOR,
+        rule: 'pattern_coverage',
+        detail: `the ${goal || 'general fitness'} shape expects ${shape.patterns.join(', ')}; missing ${missing.join(', ')}`,
+      });
+    }
+  }
+
+  // Weekly volume is the sum of every prescribed set for a muscle. Checked
+  // only when the plan holds more than one session: a single-session plan is
+  // not the client's whole week, so comparing it to a weekly minimum would
+  // invent a deficit.
+  if (landmarks instanceof Map && landmarks.size && days >= 2) {
+    const ranges = new Map();
+    for (const [muscle, range] of landmarks) ranges.set(normaliseName(muscle), range);
+
+    const weekly = new Map(); // normalised muscle → { muscle, sets }
+    for (const ex of exercises) {
+      const hit = screened.get(normaliseName(ex.name));
+      const muscle = hit?.target_muscle;
+      const sets = num(ex.sets);
+      if (!muscle || sets === null || sets <= 0) continue;
+      const key = normaliseName(muscle);
+      const prior = weekly.get(key);
+      weekly.set(key, { muscle, sets: (prior?.sets || 0) + sets });
+    }
+
+    for (const [key, { muscle, sets }] of weekly) {
+      const range = ranges.get(key);
+      if (!range) continue;
+      const mev = num(range.mev_sets);
+      const mrv = num(range.mrv_sets);
+      if (mev !== null && sets < mev) {
+        violations.push({
+          severity: SEVERITY.MINOR,
+          rule: 'volume_below_mev',
+          where: muscle,
+          detail: `${muscle}: ${sets} weekly sets, below the studio's ${mev}-set minimum`,
+        });
+      } else if (mrv !== null && sets > mrv) {
+        violations.push({
+          severity: SEVERITY.MAJOR,
+          rule: 'volume_above_mrv',
+          where: muscle,
+          detail: `${muscle}: ${sets} weekly sets, above the studio's ${mrv}-set ceiling`,
+        });
+      }
+    }
   }
 
   violations.sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);

@@ -16,8 +16,10 @@ const {
   LOGO_IMAGES,
   DOCUMENTS,
   FORM_VIDEOS,
+  KNOWLEDGE_DOCUMENTS,
   SIGNATURES,
 } = require('../lib/fileSignatures');
+const { DOCX_MIME, XLSX_MIME } = require('../lib/ai/textExtract');
 
 /** Build a buffer with `magic` at offset 0, padded to a realistic length. */
 function buf(magic, { size = 64 } = {}) {
@@ -136,6 +138,42 @@ describe('the sets preserve each route’s previous behaviour', () => {
     expect(Object.isFrozen(SIGNATURES)).toBe(true);
     expect(Object.isFrozen(PROFILE_IMAGES)).toBe(true);
     expect(Object.isFrozen(SIGNATURES.webp.magic)).toBe(true);
+  });
+});
+
+describe('knowledge documents', () => {
+  /** A ZIP container carrying one entry name, the way OOXML files do. */
+  const zipWith = (entry) => {
+    const b = Buffer.alloc(256);
+    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(b, 0);
+    Buffer.from(entry, 'ascii').copy(b, 8);
+    return b;
+  };
+
+  test('identifies DOCX and XLSX by the entries inside the ZIP container', () => {
+    // Both are ZIPs. Magic alone cannot tell them apart, and accepting a bare
+    // ZIP would let any archive through as a document.
+    expect(detectFileType(zipWith('word/document.xml'), KNOWLEDGE_DOCUMENTS))
+      .toEqual({ mime: DOCX_MIME, ext: 'docx' });
+    expect(detectFileType(zipWith('xl/workbook.xml'), KNOWLEDGE_DOCUMENTS))
+      .toEqual({ mime: XLSX_MIME, ext: 'xlsx' });
+  });
+
+  test('refuses a bare ZIP and an archive that is neither format', () => {
+    const bare = Buffer.alloc(64);
+    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(bare, 0);
+    expect(detectFileType(bare, KNOWLEDGE_DOCUMENTS)).toBeNull();
+    expect(detectFileType(zipWith('photos/holiday.jpg'), KNOWLEDGE_DOCUMENTS)).toBeNull();
+  });
+
+  test('still accepts PDF and plain text', () => {
+    expect(detectFileType(buf(PDF), KNOWLEDGE_DOCUMENTS).ext).toBe('pdf');
+    // Plain text has no signature; the route verifies it by decoding.
+    expect(KNOWLEDGE_DOCUMENTS.map((s) => s.ext)).toEqual(['pdf', 'docx', 'xlsx']);
+  });
+
+  test('the knowledge set is frozen like the rest of the table', () => {
+    expect(Object.isFrozen(KNOWLEDGE_DOCUMENTS)).toBe(true);
   });
 });
 

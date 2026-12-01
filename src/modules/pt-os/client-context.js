@@ -219,6 +219,9 @@ async function loadDigitalTwin(clientId, orgId, {
     // Where they are in the programme they are already on — the half the
     // generator was missing.
     program: programState(assignment, sessions),
+    // The studio's ranges, so the plan audit judges volume against the same
+    // numbers the twin used rather than re-reading them.
+    landmarks,
     window_weeks: weeks,
   };
 }
@@ -652,7 +655,15 @@ async function screenPlanExercises(names = [], { orgId, screen } = {}) {
     // share one target_muscle). Where that happens the STRICTER verdict wins,
     // so an ambiguous name can never be cleared by its more permissive twin.
     if (!prior || RANK_OF[result.verdict] > RANK_OF[prior.verdict]) {
-      out.set(key, { name: row.name, verdict: result.verdict, reasons: result.reasons });
+      out.set(key, {
+        name: row.name,
+        verdict: result.verdict,
+        reasons: result.reasons,
+        // Carried so the plan audit can judge balance and weekly volume
+        // without a second library read.
+        movement_pattern: row.movement_pattern || null,
+        target_muscle: row.target_muscle || null,
+      });
     }
   }
   return out;

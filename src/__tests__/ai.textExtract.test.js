@@ -16,6 +16,19 @@
 const PDFDocument = require('pdfkit');
 const { extractText, SUPPORTED_MIME_TYPES } = require('../lib/ai/textExtract');
 
+// DOCX and XLSX are binary containers; the adapter's job is to hand the
+// buffer to the parser and normalise what comes back. The parsers themselves
+// are third-party and not what these tests pin.
+jest.mock('mammoth', () => ({ extractRawText: jest.fn() }));
+jest.mock('read-excel-file/node', () => jest.fn());
+
+const mammoth = require('mammoth');
+const readXlsxFile = require('read-excel-file/node');
+
+const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const ZIP = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]);
+
 const SOP_TITLE = 'Gym Cleaning SOP';
 const SOP_BODY =
   'All equipment must be wiped down after every session. ' +
@@ -38,7 +51,7 @@ function makeTextPdf() {
 
 describe('extractText', () => {
   it('declares the MIME types the upload route accepts', () => {
-    expect(SUPPORTED_MIME_TYPES).toEqual(expect.arrayContaining(['application/pdf', 'text/plain']));
+    expect(SUPPORTED_MIME_TYPES).toEqual(expect.arrayContaining(['application/pdf', 'text/plain', 'text/csv', DOCX, XLSX]));
   });
 
   it('extracts the text layer from a real PDF', async () => {
@@ -54,6 +67,43 @@ describe('extractText', () => {
   it('reads plain text files as-is', async () => {
     const text = await extractText(Buffer.from('  Front desk opening checklist  ', 'utf8'), 'text/plain');
     expect(text).toBe('Front desk opening checklist');
+  });
+
+  it('reads CSV as text and strips a UTF-8 BOM', async () => {
+    const text = await extractText(
+      Buffer.from('\uFEFFExercise,Sets\nSquat,4\n', 'utf8'),
+      'text/csv',
+    );
+    expect(text).toBe('Exercise,Sets\nSquat,4');
+  });
+
+  it('extracts the text layer from a DOCX', async () => {
+    mammoth.extractRawText.mockResolvedValue({ value: '  Front desk opening checklist  ' });
+
+    const text = await extractText(ZIP, DOCX);
+
+    expect(text).toBe('Front desk opening checklist');
+    expect(mammoth.extractRawText).toHaveBeenCalledWith({ buffer: ZIP });
+  });
+
+  it('flattens an XLSX workbook by row and cell', async () => {
+    readXlsxFile.mockResolvedValue([
+      ['Exercise', 'Sets', null],
+      ['Squat', 4, true],
+    ]);
+
+    const text = await extractText(ZIP, XLSX);
+
+    expect(text).toBe('Exercise\tSets\nSquat\t4\ttrue');
+    expect(readXlsxFile).toHaveBeenCalledWith(ZIP);
+  });
+
+  it('throws a readable error when a DOCX or XLSX cannot be parsed', async () => {
+    mammoth.extractRawText.mockRejectedValue(new Error('bad zip'));
+    readXlsxFile.mockRejectedValue(new Error('bad workbook'));
+
+    await expect(extractText(ZIP, DOCX)).rejects.toThrow(/Could not read this DOCX/);
+    await expect(extractText(ZIP, XLSX)).rejects.toThrow(/Could not read this spreadsheet/);
   });
 
   it('throws a descriptive error for an unsupported type', async () => {
