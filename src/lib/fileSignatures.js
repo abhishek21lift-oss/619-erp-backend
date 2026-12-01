@@ -71,6 +71,21 @@ const SIGNATURES = Object.freeze({
     ext: 'pdf',
     magic: Object.freeze([0x25, 0x50, 0x44, 0x46]), // "%PDF"
   }),
+  // DOCX and XLSX are both ZIP containers. The magic identifies the
+  // container; the entry name identifies which OOXML format it is. Without
+  // this, any ZIP — a backup, a photo album — would pass as a document.
+  docx: Object.freeze({
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ext: 'docx',
+    magic: Object.freeze([0x50, 0x4b, 0x03, 0x04]), // "PK\x03\x04"
+    contains: Object.freeze(['word/document.xml']),
+  }),
+  xlsx: Object.freeze({
+    mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ext: 'xlsx',
+    magic: Object.freeze([0x50, 0x4b, 0x03, 0x04]),
+    contains: Object.freeze(['xl/workbook.xml']),
+  }),
   mp4: Object.freeze({
     mime: 'video/mp4',
     ext: 'mp4',
@@ -96,6 +111,9 @@ const SIGNATURES = Object.freeze({
 const PROFILE_IMAGES = Object.freeze([
   SIGNATURES.jpg, SIGNATURES.png, SIGNATURES.gif, SIGNATURES.webp,
 ]);
+
+/** Knowledge-base documents: PDF, Word, Excel. Plain text is checked by decode. */
+const KNOWLEDGE_DOCUMENTS = Object.freeze([SIGNATURES.pdf, SIGNATURES.docx, SIGNATURES.xlsx]);
 
 /** Lift videos from a phone: MP4 (Android, most cameras) and MOV (iPhone). */
 const FORM_VIDEOS = Object.freeze([SIGNATURES.mp4, SIGNATURES.mov]);
@@ -127,6 +145,15 @@ function matches(buf, sig) {
       if (buf[offset + i] !== bytes[i]) return false;
     }
   }
+  // Container formats (OOXML) carry their identity as an entry name. The
+  // central directory sits at the end, so the whole buffer is searched rather
+  // than a fixed header window.
+  if (sig.contains) {
+    const hay = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    for (const needle of sig.contains) {
+      if (!hay.includes(needle)) return false;
+    }
+  }
   return true;
 }
 
@@ -153,6 +180,7 @@ module.exports = {
   PROFILE_IMAGES,
   LOGO_IMAGES,
   DOCUMENTS,
+  KNOWLEDGE_DOCUMENTS,
   FORM_VIDEOS,
   detectFileType,
 };

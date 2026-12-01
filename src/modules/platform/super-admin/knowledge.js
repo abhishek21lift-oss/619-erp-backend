@@ -21,6 +21,7 @@ const pool = require('../../../db/pool');
 const { saveFile } = require('../../../lib/fileStorage');
 const { deleteDocument, getCorpusVersion } = require('../../../lib/ai/knowledgeBase');
 const { SUPPORTED_MIME_TYPES } = require('../../../lib/ai/textExtract');
+const { detectFileType, KNOWLEDGE_DOCUMENTS } = require('../../../lib/fileSignatures');
 const logger = require('../../../lib/logger');
 const { invalidFileType } = require('../../../middleware/errorHandler');
 const { audit } = require('./shared');
@@ -28,7 +29,13 @@ const { audit } = require('./shared');
 const router = express.Router();
 
 const CATEGORIES = ['sop', 'guide', 'policy'];
-const EXT_BY_MIME = { 'application/pdf': 'pdf', 'text/plain': 'txt' };
+const EXT_BY_MIME = {
+  'application/pdf': 'pdf',
+  'text/plain': 'txt',
+  'text/csv': 'csv',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+};
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -101,10 +108,23 @@ router.post('/ai/knowledge', (req, res, next) => {
       });
     }
 
+    // Content wins over the multipart claim, exactly as on the studio route.
+    const detected = detectFileType(req.file.buffer, KNOWLEDGE_DOCUMENTS);
+    const declared = req.file.mimetype;
+    const isTextual = !detected
+      && (declared === 'text/plain' || declared === 'text/csv')
+      && !req.file.buffer.includes(0);
+    if (!detected && !isTextual) {
+      return res.status(400).json({
+        error: { code: 'VALIDATION', message: 'File content does not match its declared type' },
+      });
+    }
+    const mimeType = detected ? detected.mime : declared;
+
     const id = randomUUID();
-    const ext = EXT_BY_MIME[req.file.mimetype] || 'bin';
+    const ext = detected?.ext || EXT_BY_MIME[mimeType] || 'bin';
     const fileKey = `knowledge/${id}.${ext}`;
-    await saveFile('knowledge', `${id}.${ext}`, req.file.buffer, req.file.mimetype,
+    await saveFile('knowledge', `${id}.${ext}`, req.file.buffer, mimeType,
       { organizationId: null, uploadedBy: req.user?.id });
 
     const { rows } = await pool.query(
@@ -114,7 +134,7 @@ router.post('/ai/knowledge', (req, res, next) => {
        VALUES ($1, NULL, TRUE, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')
        RETURNING id, title, source_version, category, filename, mime_type, file_size_bytes,
                  status, chunk_count, approval_status, created_at`,
-      [id, title, category, req.file.originalname, fileKey, req.file.mimetype, req.file.size,
+      [id, title, category, req.file.originalname, fileKey, mimeType, req.file.size,
        req.user?.id || null, sourceVersion, contentHash]
     );
 

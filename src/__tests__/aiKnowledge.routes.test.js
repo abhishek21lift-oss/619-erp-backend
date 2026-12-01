@@ -155,6 +155,77 @@ describe('POST /api/ai/knowledge/:id/reindex', () => {
 });
 
 describe('POST /api/ai/knowledge — upload', () => {
+  /** A ZIP container carrying one entry name, the way OOXML files do. */
+  const zipWith = (entry) => {
+    const b = Buffer.alloc(128);
+    Buffer.from([0x50, 0x4b, 0x03, 0x04]).copy(b, 0);
+    Buffer.from(entry, 'ascii').copy(b, 8);
+    return b;
+  };
+
+  const insertedMime = () => {
+    const call = pool.query.mock.calls.find(([sql]) => /INSERT INTO ai_documents/.test(String(sql)));
+    return call?.[1]?.[7];
+  };
+
+  test('accepts CSV as text', async () => {
+    pool.query.mockResolvedValue({ rows: [{ id: 'doc-1' }], rowCount: 1 });
+
+    const res = await request(app)
+      .post('/api/ai/knowledge')
+      .field('title', 'Opening checklist')
+      .attach('file', Buffer.from('Exercise,Sets\nSquat,4\n'), {
+        filename: 'checklist.csv', contentType: 'text/csv',
+      });
+
+    expect(res.status).toBe(201);
+    expect(insertedMime()).toBe('text/csv');
+  });
+
+  test('accepts DOCX and stores it under its real MIME type', async () => {
+    pool.query.mockResolvedValue({ rows: [{ id: 'doc-1' }], rowCount: 1 });
+
+    const res = await request(app)
+      .post('/api/ai/knowledge')
+      .field('title', 'SOP')
+      .attach('file', zipWith('word/document.xml'), {
+        filename: 'sop.docx',
+        contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      });
+
+    expect(res.status).toBe(201);
+    expect(insertedMime()).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  });
+
+  test('accepts XLSX and stores it under its real MIME type', async () => {
+    pool.query.mockResolvedValue({ rows: [{ id: 'doc-1' }], rowCount: 1 });
+
+    const res = await request(app)
+      .post('/api/ai/knowledge')
+      .field('title', 'Programming table')
+      .attach('file', zipWith('xl/workbook.xml'), {
+        filename: 'programming.xlsx',
+        contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+
+    expect(res.status).toBe(201);
+    expect(insertedMime()).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  });
+
+  test('rejects a bare ZIP that claims to be a DOCX', async () => {
+    pool.query.mockResolvedValue({ rows: [{ id: 'doc-1' }], rowCount: 1 });
+
+    const res = await request(app)
+      .post('/api/ai/knowledge')
+      .field('title', 'SOP')
+      .attach('file', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]), {
+        filename: 'sop.docx',
+        contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      });
+
+    expect(res.status).toBe(400);
+  });
+
   test('rejects a file that claims to be a PDF but is not', async () => {
     // This route filtered on the client-declared mimetype alone, so arbitrary
     // bytes labelled application/pdf reached pdf.js in the ingestion worker.

@@ -1,7 +1,10 @@
 'use strict';
-// Plain-text extraction for the AI knowledge base. Phase 1 supports the two
-// formats SOPs/guides/policies actually show up in: PDF and plain text.
-// DOCX/CSV/Excel ingestion is a deliberate fast-follow, not implemented here.
+// Plain-text extraction for the AI knowledge base.
+//
+// SOPs, guides and policies show up as PDFs, Word documents, spreadsheets,
+// CSV exports and plain text. Each format is parsed by the library that
+// specialises in it; this module's job is to normalise the result to text and
+// turn a parser failure into a message a trainer can act on.
 //
 // Uses pdf-parse v2's PDFParse class (modern pdfjs-dist under the hood).
 // The v1.x API (`pdfParse(buffer)`) was tried first and rejected: 1.1.1 is a
@@ -13,7 +16,29 @@
 
 const logger = require('../logger');
 
-const SUPPORTED_MIME_TYPES = ['application/pdf', 'text/plain'];
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+const SUPPORTED_MIME_TYPES = [
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  DOCX_MIME,
+  XLSX_MIME,
+];
+
+/** Spreadsheet cells as text, with trailing empty cells dropped per row. */
+function sheetToText(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map((row) => {
+      const cells = (Array.isArray(row) ? row : [])
+        .map((cell) => (cell === null || cell === undefined ? '' : String(cell)));
+      while (cells.length && cells[cells.length - 1] === '') cells.pop();
+      return cells.join('\t');
+    })
+    .join('\n')
+    .trim();
+}
 
 /**
  * Extracts plain text from a document buffer. Throws a descriptive error for
@@ -40,11 +65,36 @@ async function extractText(buffer, mimeType) {
     }
   }
 
-  if (mimeType === 'text/plain') {
-    return buffer.toString('utf8').trim();
+  if (mimeType === 'text/plain' || mimeType === 'text/csv') {
+    // Excel and some Windows tools prefix UTF-8 CSV with a BOM. Left in, it
+    // becomes the first character of the first embedded chunk.
+    return buffer.toString('utf8').replace(/^\uFEFF/, '').trim();
+  }
+
+  if (mimeType === DOCX_MIME) {
+    // Lazy-required for the same reason as pdf-parse: mammoth pulls in a ZIP
+    // reader and an XML parser that most requests never touch.
+    const mammoth = require('mammoth');
+    try {
+      const result = await mammoth.extractRawText({ buffer });
+      return (result?.value || '').trim();
+    } catch (err) {
+      logger.warn({ err: err.message }, 'ai_knowledge_docx_parse_failed');
+      throw new Error(`Could not read this DOCX (${err.message}). It may be password-protected or corrupted.`, { cause: err });
+    }
+  }
+
+  if (mimeType === XLSX_MIME) {
+    const readXlsxFile = require('read-excel-file/node');
+    try {
+      return sheetToText(await readXlsxFile(buffer));
+    } catch (err) {
+      logger.warn({ err: err.message }, 'ai_knowledge_xlsx_parse_failed');
+      throw new Error(`Could not read this spreadsheet (${err.message}). It may be password-protected or corrupted.`, { cause: err });
+    }
   }
 
   throw new Error(`Unsupported file type: ${mimeType}`);
 }
 
-module.exports = { extractText, SUPPORTED_MIME_TYPES };
+module.exports = { extractText, SUPPORTED_MIME_TYPES, DOCX_MIME, XLSX_MIME };
