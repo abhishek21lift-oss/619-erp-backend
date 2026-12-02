@@ -24,6 +24,7 @@
 // proof cannot quietly skip in the one place it matters.
 
 const { Pool } = require('pg');
+const { addMonths } = require('./helpers/dates');
 
 const DB_URL = process.env.RLS_TEST_DATABASE_URL;
 const describeIf = DB_URL ? describe : describe.skip;
@@ -112,9 +113,9 @@ describeIf('PT current-term financials, against a real database', () => {
 
     // 2. Partial payment.
     await mkClient('partial', ORG_A,
-      { fee: 30000, paid: 20000, balance: 10000, start: '2026-09-01', end: '2026-12-01' });
+      { fee: 30000, paid: 20000, balance: 10000, start: addMonths(-3), end: addMonths(3) });
     await mkSub(ids['partial'],
-      { start: '2026-09-01', end: '2026-12-01', price: 30000, paid: 5000, balance: 25000 });
+      { start: addMonths(-3), end: addMonths(3), price: 30000, paid: 5000, balance: 25000 });
 
     // 3. THE PRODUCTION BUG. A zero-value enrollment snapshot beside a client
     //    row that is correct and ledger-backed.
