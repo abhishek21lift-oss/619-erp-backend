@@ -11,6 +11,8 @@
 //     raised with no payment behind it.
 // These drive the real route against a real migrated database.
 
+const { today, addMonths } = require('./helpers/dates');
+
 const DB_URL = process.env.RLS_TEST_DATABASE_URL;
 const describeIf = DB_URL ? describe : describe.skip;
 
@@ -98,7 +100,7 @@ describeIf('Atomic enrolment, against a real database', () => {
     return res.body.data;
   }
   const ENROL = {
-    status: 'active', pt_start_date: '2026-09-01', pt_end_date: '2026-12-01', duration_months: 3,
+    status: 'active', pt_start_date: today(), pt_end_date: addMonths(3), duration_months: 3,
     final_amount: 9000, paid_amount: 9000, payment_method: 'UPI',
   };
   const enroll = (id, body = ENROL) => request().patch(`/api/pt-os/clients/${id}`).send(body);

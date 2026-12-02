@@ -64,7 +64,7 @@
     "read-excel-file": "^9.3.14",
     "redis": "^6.3.1",
     "resend": "^6.37.0",
-    "ws": "^8.22.1",
+    "ws": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

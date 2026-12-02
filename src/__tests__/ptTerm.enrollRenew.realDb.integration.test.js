@@ -9,6 +9,8 @@
 // can be in and assert the one flag the profile now reads (`has_pt_term`) and
 // what the renew route allows.
 
+const { today, addMonths } = require('./helpers/dates');
+
 const DB_URL = process.env.RLS_TEST_DATABASE_URL;
 const describeIf = DB_URL ? describe : describe.skip;
 
@@ -32,6 +34,9 @@ jest.mock('../lib/subscription', () => ({
   ...jest.requireActual('../lib/subscription'),
   clientLimitStatus: async () => ({ limit: null, count: 0, atLimit: false }),
 }));
+
+const TERM_START = today();
+const TERM_END = addMonths(3);
 
 const ORG = 'c1e70000-0000-4000-8000-0000000003b1';
 const USER = 'ptt-trainer-user';
@@ -90,10 +95,10 @@ describeIf('Enroll vs Renew, against a real database', () => {
   }
   const profile = async (id) => (await request().get(`/api/pt-os/clients/${id}`)).body.data;
   const renew = (id, extra = {}) => request().post(`/api/pt-os/clients/${id}/renew`).send({
-    pt_start_date: '2026-10-02', duration_months: 1, final_amount: 5000, paid_amount: 0, ...extra,
+    pt_start_date: TERM_END, duration_months: 1, final_amount: 5000, paid_amount: 0, ...extra,
   });
   const enroll = (id, extra = {}) => request().patch(`/api/pt-os/clients/${id}`).send({
-    status: 'active', pt_start_date: '2026-09-01', pt_end_date: '2026-12-01', duration_months: 3,
+    status: 'active', pt_start_date: TERM_START, pt_end_date: TERM_END, duration_months: 3,
     final_amount: 9000, paid_amount: 0, ...extra,
   });
   const count = async (table, id) => Number((await pool.query(
@@ -145,7 +150,7 @@ describeIf('Enroll vs Renew, against a real database', () => {
     const before = await profile(c.id);
     expect(Number(before.balance_amount)).toBe(5000);
 
-    const res = await renew(c.id, { pt_start_date: '2026-12-01', final_amount: 6000, paid_amount: 2000 });
+    const res = await renew(c.id, { pt_start_date: TERM_END, final_amount: 6000, paid_amount: 2000 });
     expect(res.status).toBe(200);
     const after = await profile(c.id);
     expect(after.has_pt_term).toBe(true);
@@ -160,7 +165,7 @@ describeIf('Enroll vs Renew, against a real database', () => {
   it('a duplicate renewal inside the window is refused', async () => {
     const c = await create({});
     await enroll(c.id);
-    const body = { pt_start_date: '2026-12-01', final_amount: 7000 };
+    const body = { pt_start_date: TERM_END, final_amount: 7000 };
     expect((await renew(c.id, body)).status).toBe(200);
     const dup = await renew(c.id, body);
     expect(dup.status).toBe(409);
@@ -178,7 +183,7 @@ describeIf('Enroll vs Renew, against a real database', () => {
     const p = await profile(c.id);
     expect(p.days_left).toBeLessThan(0);
     expect(p.has_pt_term).toBe(true);
-    expect((await renew(c.id, { pt_start_date: '2026-10-02' })).status).toBe(200);
+    expect((await renew(c.id, { pt_start_date: today() })).status).toBe(200);
   });
 
   it('a client cannot be created WITH a package: screening comes first', async () => {
@@ -202,10 +207,10 @@ describeIf('Enroll vs Renew, against a real database', () => {
   it('a legacy client with renewal history but a cleared end date can still be renewed', async () => {
     const c = await create({});
     await enroll(c.id);
-    await renew(c.id, { pt_start_date: '2026-12-01', final_amount: 3000 });
+    await renew(c.id, { pt_start_date: TERM_END, final_amount: 3000 });
     await pool.query(`UPDATE pt_clients SET pt_end_date = NULL WHERE id = $1`, [c.id]);
     expect((await profile(c.id)).has_pt_term).toBe(true);
-    expect((await renew(c.id, { pt_start_date: '2027-02-01', final_amount: 3100 })).status).toBe(200);
+    expect((await renew(c.id, { pt_start_date: addMonths(5), final_amount: 3100 })).status).toBe(200);
   });
 
   it('migration 224 clears only the invented start date, never a real one', async () => {
@@ -226,7 +231,7 @@ describeIf('Enroll vs Renew, against a real database', () => {
     const start = async (id) => (await pool.query(
       "SELECT to_char(pt_start_date, 'YYYY-MM-DD') AS d FROM pt_clients WHERE id = $1", [id])).rows[0].d;
     expect(await start(bare.id)).toBeNull();
-    expect(String(await start(enrolled.id))).toMatch(/^2026-09-01/);
+    expect(String(await start(enrolled.id))).toBe(TERM_START);
     expect(String(await start(owing.id))).toMatch(/^2026-05-05/); // money on the row: left alone
   });
 });
