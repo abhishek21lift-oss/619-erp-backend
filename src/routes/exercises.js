@@ -25,6 +25,7 @@ const pool = require('../db/pool');
 const { auth } = require('../middleware/auth');
 const { tenantScope, orgIdOf } = require('../lib/tenant-db');
 const { normaliseTrackingModes, TrackingModeError } = require('../lib/trackingModes');
+const exerciseFacets = require('../modules/training/exercise-facets.repository');
 
 // ─── PERMISSIONS ──────────────────────────────────────────────
 
@@ -389,10 +390,8 @@ router.get('/meta', auth, async (req, res, next) => {
                     AND e.difficulty IS NOT NULL GROUP BY e.difficulty`, params),
       pool.query(`SELECT e.movement_pattern AS slug, e.movement_pattern AS name, COUNT(*)::int AS count ${base}
                     AND e.movement_pattern IS NOT NULL GROUP BY e.movement_pattern ORDER BY 3 DESC`, params),
-      pool.query(`SELECT e.family AS slug, e.family AS name, COUNT(*)::int AS count ${base}
-                    AND e.family IS NOT NULL GROUP BY e.family ORDER BY 3 DESC`, params),
-      pool.query(`SELECT e.training_type AS slug, e.training_type AS name, COUNT(*)::int AS count ${base}
-                    AND e.training_type IS NOT NULL GROUP BY e.training_type ORDER BY 2`, params),
+      exerciseFacets.familyFacets(base, params),
+      exerciseFacets.trainingTypeFacets(base, params),
       pool.query(`SELECT COUNT(*)::int AS total,
                          COUNT(*) FILTER (WHERE e.is_custom)::int AS custom,
                          COUNT(*) FILTER (WHERE e.mechanic = 'compound')::int AS compound,
