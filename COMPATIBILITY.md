@@ -58,6 +58,10 @@ surface cannot break a client already in the field, so it does not raise it:
 - `GET /api/auth/webauthn/credentials` now also returns `credential_id` on each
   row. An added field, not a renamed or narrowed one; existing consumers ignore
   it.
+- Exercise library rows now also return `body_group` (the nine-group editorial
+  taxonomy) and `GET /api/exercises` accepts a `body_group` filter. The detail
+  muscle map may now carry `stretched` as a fourth role. Added values and an
+  added optional field; older clients keep working and simply ignore them.
 
 ## Fitness assessment scoring formula v2 (synchronized release)
 

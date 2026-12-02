@@ -188,7 +188,8 @@ function nameTaken(res, conflict) {
 /** Shared column list for list/detail responses. One list, one source. */
 const EXERCISE_COLUMNS = `
   e.id, e.name, e.slug, e.description,
-  e.muscle_group, e.body_part, e.target_muscle, e.secondary_muscles,
+  e.muscle_group, COALESCE(e.body_group, e.muscle_group) AS body_group,
+  e.body_part, e.target_muscle, e.secondary_muscles,
   e.equipment, e.difficulty, e.exercise_type, e.force, e.mechanic,
   e.movement_pattern, e.plane_of_motion,
   e.family, e.training_type, e.laterality, e.verification_status,
@@ -241,7 +242,7 @@ const EXERCISE_MUSCLE_JOIN = `
 // ─── LIST / SEARCH ────────────────────────────────────────────
 //
 // GET /api/exercises
-//   q, muscle, body_region, equipment, category, difficulty, mechanic, force,
+//   q, muscle, body_region, body_group, equipment, category, difficulty, mechanic, force,
 //   pattern, family, training_type, verification_status, tag, favorites_only,
 //   include_archived, sort, limit, offset
 //
@@ -287,6 +288,7 @@ router.get('/', auth, async (req, res, next) => {
     };
     eq('m.slug',        req.query.muscle);
     eq('m.body_region', req.query.body_region);
+    eq('COALESCE(e.body_group, e.muscle_group)', req.query.body_group);
     eq('q.slug',        req.query.equipment);
     eq('c.slug',        req.query.category);
     eq('e.difficulty',  req.query.difficulty);
@@ -374,7 +376,7 @@ router.get('/meta', auth, async (req, res, next) => {
     const vis = visibilityClause(req, params);
     const base = `${EXERCISE_JOINS} WHERE e.deleted_at IS NULL AND e.archived_at IS NULL AND ${vis}`;
 
-    const [muscles, equipment, categories, difficulties, patterns, families, trainingTypes, verificationStatuses, totals] = await Promise.all([
+    const [muscles, equipment, categories, difficulties, patterns, families, trainingTypes, verificationStatuses, bodyGroups, totals] = await Promise.all([
       // ids come back alongside slugs because the exercise editor posts FKs,
       // and a second round trip just to translate a slug it already has would
       // be a round trip for nothing.
@@ -394,6 +396,7 @@ router.get('/meta', auth, async (req, res, next) => {
       exerciseFacets.familyFacets(base, params),
       exerciseFacets.trainingTypeFacets(base, params),
       exerciseFacets.verificationStatusFacets(base, params),
+      exerciseFacets.bodyGroupFacets(base, params),
       pool.query(`SELECT COUNT(*)::int AS total,
                          COUNT(*) FILTER (WHERE e.is_custom)::int AS custom,
                          COUNT(*) FILTER (WHERE e.mechanic = 'compound')::int AS compound,
@@ -429,6 +432,7 @@ router.get('/meta', auth, async (req, res, next) => {
       families: families.rows,
       training_types: trainingTypes.rows,
       verification_statuses: verificationStatuses.rows,
+      body_groups: bodyGroups.rows,
       mechanics: [
         { slug: 'compound',  name: 'Compound',  count: totals.rows[0].compound },
         { slug: 'isolation', name: 'Isolation', count: totals.rows[0].isolation },

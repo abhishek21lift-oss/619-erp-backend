@@ -81,8 +81,19 @@ describe('leg master filters', () => {
     expect(q.params).toContain('needs_review');
   });
 
-  it('returns the review-status facet the rail renders', async () => {
+  it('passes the supplied body group through as a SQL predicate', async () => {
+    await request(app())
+      .get('/api/exercises?body_group=Power%20%26%20Athletic&sort=name')
+      .expect(200);
+
+    const q = listSql();
+    expect(q.sql).toMatch(/COALESCE\(e\.body_group, e\.muscle_group\) = \$\d+/);
+    expect(q.params).toContain('Power & Athletic');
+  });
+
+  it('returns the review-status and body-group facets the rail renders', async () => {
     const res = await request(app()).get('/api/exercises/meta').expect(200);
     expect(res.body).toHaveProperty('verification_statuses');
+    expect(res.body).toHaveProperty('body_groups');
   });
 });
