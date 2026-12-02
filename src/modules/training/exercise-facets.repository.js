@@ -37,4 +37,18 @@ function verificationStatusFacets(base, params) {
               END`, params);
 }
 
-module.exports = { familyFacets, trainingTypeFacets, verificationStatusFacets };
+// The nine editorial body groups (migration 299). COALESCE keeps rows a studio
+// creates without a group visible under their anatomical group instead of
+// disappearing from the filter.
+function bodyGroupFacets(base, params) {
+  return pool.query(
+    `SELECT COALESCE(e.body_group, e.muscle_group) AS slug,
+            COALESCE(e.body_group, e.muscle_group) AS name,
+            COUNT(*)::int AS count ${base}
+       AND COALESCE(e.body_group, e.muscle_group) IS NOT NULL
+     GROUP BY 1, 2 ORDER BY 3 DESC`, params);
+}
+
+module.exports = {
+  familyFacets, trainingTypeFacets, verificationStatusFacets, bodyGroupFacets,
+};
