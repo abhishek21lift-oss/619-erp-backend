@@ -70,4 +70,19 @@ describe('leg master filters', () => {
     expect(res.body).toHaveProperty('families');
     expect(res.body).toHaveProperty('training_types');
   });
+
+  it('passes verification status through as a SQL predicate', async () => {
+    await request(app())
+      .get('/api/exercises?verification_status=needs_review&sort=name')
+      .expect(200);
+
+    const q = listSql();
+    expect(q.sql).toMatch(/\be\.verification_status = \$\d+/);
+    expect(q.params).toContain('needs_review');
+  });
+
+  it('returns the review-status facet the rail renders', async () => {
+    const res = await request(app()).get('/api/exercises/meta').expect(200);
+    expect(res.body).toHaveProperty('verification_statuses');
+  });
 });

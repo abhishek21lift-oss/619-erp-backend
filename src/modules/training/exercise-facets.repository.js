@@ -16,4 +16,25 @@ function trainingTypeFacets(base, params) {
        AND e.training_type IS NOT NULL GROUP BY e.training_type ORDER BY 2`, params);
 }
 
-module.exports = { familyFacets, trainingTypeFacets };
+// Review state, named for the rail and ordered by how much attention it needs:
+// a reviewer opens the queue, not the verified pile.
+function verificationStatusFacets(base, params) {
+  return pool.query(
+    `SELECT e.verification_status AS slug,
+            CASE e.verification_status
+              WHEN 'needs_review'     THEN 'Needs review'
+              WHEN 'duplicate_review' THEN 'Duplicate review'
+              WHEN 'verified'         THEN 'Verified'
+              ELSE e.verification_status
+            END AS name,
+            COUNT(*)::int AS count ${base}
+       AND e.verification_status IS NOT NULL
+     GROUP BY e.verification_status
+     ORDER BY CASE e.verification_status
+                WHEN 'needs_review' THEN 1
+                WHEN 'duplicate_review' THEN 2
+                ELSE 3
+              END`, params);
+}
+
+module.exports = { familyFacets, trainingTypeFacets, verificationStatusFacets };

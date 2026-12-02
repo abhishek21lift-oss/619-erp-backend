@@ -242,8 +242,8 @@ const EXERCISE_MUSCLE_JOIN = `
 //
 // GET /api/exercises
 //   q, muscle, body_region, equipment, category, difficulty, mechanic, force,
-//   pattern, family, training_type, tag, favorites_only, include_archived,
-//   sort, limit, offset
+//   pattern, family, training_type, verification_status, tag, favorites_only,
+//   include_archived, sort, limit, offset
 //
 // Search runs the tsvector index first and falls back to trigram similarity in
 // the same query, so "bech press" and "incl db" still land. Ordering by
@@ -295,6 +295,7 @@ router.get('/', auth, async (req, res, next) => {
     eq('e.movement_pattern', req.query.pattern);
     eq('e.family',      req.query.family);
     eq('e.training_type', req.query.training_type);
+    eq('e.verification_status', req.query.verification_status);
 
     if (req.query.tag) {
       params.push(req.query.tag);
@@ -373,7 +374,7 @@ router.get('/meta', auth, async (req, res, next) => {
     const vis = visibilityClause(req, params);
     const base = `${EXERCISE_JOINS} WHERE e.deleted_at IS NULL AND e.archived_at IS NULL AND ${vis}`;
 
-    const [muscles, equipment, categories, difficulties, patterns, families, trainingTypes, totals] = await Promise.all([
+    const [muscles, equipment, categories, difficulties, patterns, families, trainingTypes, verificationStatuses, totals] = await Promise.all([
       // ids come back alongside slugs because the exercise editor posts FKs,
       // and a second round trip just to translate a slug it already has would
       // be a round trip for nothing.
@@ -392,6 +393,7 @@ router.get('/meta', auth, async (req, res, next) => {
                     AND e.movement_pattern IS NOT NULL GROUP BY e.movement_pattern ORDER BY 3 DESC`, params),
       exerciseFacets.familyFacets(base, params),
       exerciseFacets.trainingTypeFacets(base, params),
+      exerciseFacets.verificationStatusFacets(base, params),
       pool.query(`SELECT COUNT(*)::int AS total,
                          COUNT(*) FILTER (WHERE e.is_custom)::int AS custom,
                          COUNT(*) FILTER (WHERE e.mechanic = 'compound')::int AS compound,
@@ -426,6 +428,7 @@ router.get('/meta', auth, async (req, res, next) => {
       movement_patterns: patterns.rows,
       families: families.rows,
       training_types: trainingTypes.rows,
+      verification_statuses: verificationStatuses.rows,
       mechanics: [
         { slug: 'compound',  name: 'Compound',  count: totals.rows[0].compound },
         { slug: 'isolation', name: 'Isolation', count: totals.rows[0].isolation },
