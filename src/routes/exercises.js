@@ -190,6 +190,8 @@ const EXERCISE_COLUMNS = `
   e.muscle_group, e.body_part, e.target_muscle, e.secondary_muscles,
   e.equipment, e.difficulty, e.exercise_type, e.force, e.mechanic,
   e.movement_pattern, e.plane_of_motion,
+  e.family, e.training_type, e.laterality, e.verification_status,
+  e.equipment_alternatives,
   e.instructions, e.coaching_cues, e.common_mistakes, e.safety_tips,
   e.contraindications, e.breathing_tips, e.tempo_recommendation,
   e.progression_notes,
@@ -239,7 +241,8 @@ const EXERCISE_MUSCLE_JOIN = `
 //
 // GET /api/exercises
 //   q, muscle, body_region, equipment, category, difficulty, mechanic, force,
-//   pattern, tag, favorites_only, include_archived, sort, limit, offset
+//   pattern, family, training_type, tag, favorites_only, include_archived,
+//   sort, limit, offset
 //
 // Search runs the tsvector index first and falls back to trigram similarity in
 // the same query, so "bech press" and "incl db" still land. Ordering by
@@ -258,10 +261,16 @@ router.get('/', auth, async (req, res, next) => {
       params.push(q);
       const qp = `$${params.length}`;
       // websearch_to_tsquery tolerates whatever a human types — no syntax errors.
+      // Aliases are searched explicitly: the old spelling may not survive
+      // stemming ("Leg Extensions" → "leg extension") and a trainer typing a
+      // partial old name should still land.
       conds.push(`(
         e.search_vector @@ websearch_to_tsquery('english', ${qp})
         OR e.name ILIKE '%' || ${qp} || '%'
         OR similarity(e.name, ${qp}) > 0.25
+        OR EXISTS (SELECT 1 FROM exercise_aliases a
+                    WHERE a.exercise_id = e.id
+                      AND a.alias ILIKE '%' || ${qp} || '%')
       )`);
       relevance = `(
         ts_rank(e.search_vector, websearch_to_tsquery('english', ${qp})) * 4
@@ -283,6 +292,8 @@ router.get('/', auth, async (req, res, next) => {
     eq('e.mechanic',    req.query.mechanic);
     eq('e.force',       req.query.force);
     eq('e.movement_pattern', req.query.pattern);
+    eq('e.family',      req.query.family);
+    eq('e.training_type', req.query.training_type);
 
     if (req.query.tag) {
       params.push(req.query.tag);
@@ -361,7 +372,7 @@ router.get('/meta', auth, async (req, res, next) => {
     const vis = visibilityClause(req, params);
     const base = `${EXERCISE_JOINS} WHERE e.deleted_at IS NULL AND e.archived_at IS NULL AND ${vis}`;
 
-    const [muscles, equipment, categories, difficulties, patterns, totals] = await Promise.all([
+    const [muscles, equipment, categories, difficulties, patterns, families, trainingTypes, totals] = await Promise.all([
       // ids come back alongside slugs because the exercise editor posts FKs,
       // and a second round trip just to translate a slug it already has would
       // be a round trip for nothing.
@@ -378,6 +389,10 @@ router.get('/meta', auth, async (req, res, next) => {
                     AND e.difficulty IS NOT NULL GROUP BY e.difficulty`, params),
       pool.query(`SELECT e.movement_pattern AS slug, e.movement_pattern AS name, COUNT(*)::int AS count ${base}
                     AND e.movement_pattern IS NOT NULL GROUP BY e.movement_pattern ORDER BY 3 DESC`, params),
+      pool.query(`SELECT e.family AS slug, e.family AS name, COUNT(*)::int AS count ${base}
+                    AND e.family IS NOT NULL GROUP BY e.family ORDER BY 3 DESC`, params),
+      pool.query(`SELECT e.training_type AS slug, e.training_type AS name, COUNT(*)::int AS count ${base}
+                    AND e.training_type IS NOT NULL GROUP BY e.training_type ORDER BY 2`, params),
       pool.query(`SELECT COUNT(*)::int AS total,
                          COUNT(*) FILTER (WHERE e.is_custom)::int AS custom,
                          COUNT(*) FILTER (WHERE e.mechanic = 'compound')::int AS compound,
@@ -410,6 +425,8 @@ router.get('/meta', auth, async (req, res, next) => {
       categories: categories.rows,
       difficulties: difficulties.rows,
       movement_patterns: patterns.rows,
+      families: families.rows,
+      training_types: trainingTypes.rows,
       mechanics: [
         { slug: 'compound',  name: 'Compound',  count: totals.rows[0].compound },
         { slug: 'isolation', name: 'Isolation', count: totals.rows[0].isolation },
