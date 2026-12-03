@@ -278,8 +278,17 @@ describe('K11 YMCA step-test category is persisted from client demographics', ()
     expect(assessmentCols().cardio_score_computed).toBeNull();
   });
 
-  test('outside 18–55 there is no K11 category and no invented score', async () => {
+  test('a 60-year-old male is scored on the published 56–65 table', async () => {
     mockClient = { gender: 'Male', dob: dobForAge(60), workout_experience_level: 'intermediate' };
+    const res = await request(app()).post('/api/progress/assessments').send(body);
+    expect(res.status).toBe(201);
+    const cols = assessmentCols();
+    expect(cols.cardio_category).toBe('Good');
+    expect(cols.cardio_score_computed).toBe(16);
+  });
+
+  test('under 18 there is no K11 category and no invented score', async () => {
+    mockClient = { gender: 'Male', dob: dobForAge(17), workout_experience_level: 'intermediate' };
     const res = await request(app()).post('/api/progress/assessments').send(body);
     expect(res.status).toBe(201);
     expect(assessmentCols().cardio_category).toBeNull();

@@ -8,7 +8,7 @@
 // Formula-bundle version. Bump whenever any formula in this module changes.
 // The per-row framework version is stored in pt_assessments.scoring_formula_version
 // (2 = the 100-point framework); this constant tracks the bundle for parity tests.
-const FITNESS_SCORING_VERSION = '7';
+const FITNESS_SCORING_VERSION = '8';
 
 function round(n, decimals = 1) {
   const f = 10 ** decimals;
@@ -252,36 +252,37 @@ function classifyHarvardPei(pei) {
 }
 
 // K11 age-adjusted VO2max norms (mL/kg/min), by sex and five-year age band.
-// Each row is [minimum, category], highest category first; below the Poor floor
-// is Very Poor. The 65+ row is the last supplied band, so it also applies to
-// older clients. Male 65 uses 46–42: the source prints 48–42, which overlaps
-// the Superior floor and is a typo, not a second band.
+// Each row is [minimum, category], highest category first. The minimum is the
+// LOWER end of the printed range — "52–56" is Excellent from 52, not 56 — and
+// below the Poor floor is Very Poor. The 65+ row is the last supplied band, so
+// it also applies to older clients. Male 65 uses 46–42: the source prints
+// 48–42, which overlaps the Superior floor and is a typo, not a second band.
 const K11_VO2_NORMS = {
   Male: {
-    15: [[57, 'Superior'], [56, 'Excellent'], [51, 'Very Good'], [46, 'Good'], [41, 'Fair'], [35, 'Poor']],
-    20: [[56, 'Superior'], [55, 'Excellent'], [50, 'Very Good'], [45, 'Good'], [40, 'Fair'], [35, 'Poor']],
-    25: [[55, 'Superior'], [54, 'Excellent'], [49, 'Very Good'], [44, 'Good'], [39, 'Fair'], [34, 'Poor']],
-    30: [[54, 'Superior'], [53, 'Excellent'], [48, 'Very Good'], [43, 'Good'], [38, 'Fair'], [33, 'Poor']],
-    35: [[53, 'Superior'], [52, 'Excellent'], [47, 'Very Good'], [42, 'Good'], [37, 'Fair'], [32, 'Poor']],
-    40: [[52, 'Superior'], [51, 'Excellent'], [46, 'Very Good'], [41, 'Good'], [36, 'Fair'], [31, 'Poor']],
-    45: [[51, 'Superior'], [50, 'Excellent'], [45, 'Very Good'], [40, 'Good'], [35, 'Fair'], [30, 'Poor']],
-    50: [[50, 'Superior'], [49, 'Excellent'], [44, 'Very Good'], [39, 'Good'], [34, 'Fair'], [29, 'Poor']],
-    55: [[49, 'Superior'], [48, 'Excellent'], [43, 'Very Good'], [38, 'Good'], [33, 'Fair'], [28, 'Poor']],
-    60: [[48, 'Superior'], [47, 'Excellent'], [42, 'Very Good'], [37, 'Good'], [32, 'Fair'], [27, 'Poor']],
+    15: [[57, 'Superior'], [52, 'Excellent'], [47, 'Very Good'], [42, 'Good'], [37, 'Fair'], [32, 'Poor']],
+    20: [[56, 'Superior'], [51, 'Excellent'], [46, 'Very Good'], [41, 'Good'], [36, 'Fair'], [31, 'Poor']],
+    25: [[55, 'Superior'], [50, 'Excellent'], [45, 'Very Good'], [40, 'Good'], [35, 'Fair'], [30, 'Poor']],
+    30: [[54, 'Superior'], [49, 'Excellent'], [44, 'Very Good'], [39, 'Good'], [34, 'Fair'], [29, 'Poor']],
+    35: [[53, 'Superior'], [48, 'Excellent'], [43, 'Very Good'], [38, 'Good'], [33, 'Fair'], [28, 'Poor']],
+    40: [[52, 'Superior'], [47, 'Excellent'], [42, 'Very Good'], [37, 'Good'], [32, 'Fair'], [27, 'Poor']],
+    45: [[51, 'Superior'], [46, 'Excellent'], [41, 'Very Good'], [36, 'Good'], [31, 'Fair'], [26, 'Poor']],
+    50: [[50, 'Superior'], [45, 'Excellent'], [40, 'Very Good'], [35, 'Good'], [30, 'Fair'], [25, 'Poor']],
+    55: [[49, 'Superior'], [44, 'Excellent'], [39, 'Very Good'], [34, 'Good'], [29, 'Fair'], [24, 'Poor']],
+    60: [[48, 'Superior'], [43, 'Excellent'], [38, 'Very Good'], [33, 'Good'], [28, 'Fair'], [23, 'Poor']],
     65: [[47, 'Superior'], [46, 'Excellent'], [41, 'Very Good'], [36, 'Good'], [31, 'Fair'], [26, 'Poor']],
   },
   Female: {
-    15: [[54, 'Superior'], [53, 'Excellent'], [48, 'Very Good'], [43, 'Good'], [38, 'Fair'], [33, 'Poor']],
-    20: [[53, 'Superior'], [52, 'Excellent'], [47, 'Very Good'], [42, 'Good'], [37, 'Fair'], [32, 'Poor']],
-    25: [[52, 'Superior'], [51, 'Excellent'], [46, 'Very Good'], [41, 'Good'], [36, 'Fair'], [31, 'Poor']],
-    30: [[51, 'Superior'], [50, 'Excellent'], [45, 'Very Good'], [40, 'Good'], [35, 'Fair'], [30, 'Poor']],
-    35: [[50, 'Superior'], [49, 'Excellent'], [44, 'Very Good'], [39, 'Good'], [34, 'Fair'], [29, 'Poor']],
-    40: [[49, 'Superior'], [48, 'Excellent'], [43, 'Very Good'], [38, 'Good'], [33, 'Fair'], [28, 'Poor']],
-    45: [[48, 'Superior'], [47, 'Excellent'], [42, 'Very Good'], [37, 'Good'], [32, 'Fair'], [27, 'Poor']],
-    50: [[47, 'Superior'], [46, 'Excellent'], [41, 'Very Good'], [36, 'Good'], [31, 'Fair'], [26, 'Poor']],
-    55: [[46, 'Superior'], [45, 'Excellent'], [40, 'Very Good'], [35, 'Good'], [30, 'Fair'], [25, 'Poor']],
-    60: [[45, 'Superior'], [44, 'Excellent'], [39, 'Very Good'], [34, 'Good'], [29, 'Fair'], [24, 'Poor']],
-    65: [[44, 'Superior'], [43, 'Excellent'], [38, 'Very Good'], [33, 'Good'], [28, 'Fair'], [23, 'Poor']],
+    15: [[54, 'Superior'], [49, 'Excellent'], [44, 'Very Good'], [39, 'Good'], [34, 'Fair'], [29, 'Poor']],
+    20: [[53, 'Superior'], [48, 'Excellent'], [43, 'Very Good'], [38, 'Good'], [33, 'Fair'], [28, 'Poor']],
+    25: [[52, 'Superior'], [47, 'Excellent'], [42, 'Very Good'], [37, 'Good'], [32, 'Fair'], [27, 'Poor']],
+    30: [[51, 'Superior'], [46, 'Excellent'], [41, 'Very Good'], [36, 'Good'], [31, 'Fair'], [26, 'Poor']],
+    35: [[50, 'Superior'], [45, 'Excellent'], [40, 'Very Good'], [35, 'Good'], [30, 'Fair'], [25, 'Poor']],
+    40: [[49, 'Superior'], [44, 'Excellent'], [39, 'Very Good'], [34, 'Good'], [29, 'Fair'], [24, 'Poor']],
+    45: [[48, 'Superior'], [43, 'Excellent'], [38, 'Very Good'], [33, 'Good'], [28, 'Fair'], [23, 'Poor']],
+    50: [[47, 'Superior'], [42, 'Excellent'], [37, 'Very Good'], [32, 'Good'], [27, 'Fair'], [22, 'Poor']],
+    55: [[46, 'Superior'], [41, 'Excellent'], [36, 'Very Good'], [31, 'Good'], [26, 'Fair'], [21, 'Poor']],
+    60: [[45, 'Superior'], [40, 'Excellent'], [35, 'Very Good'], [30, 'Good'], [25, 'Fair'], [20, 'Poor']],
+    65: [[44, 'Superior'], [39, 'Excellent'], [34, 'Very Good'], [29, 'Good'], [24, 'Fair'], [20, 'Poor']],
   },
 };
 
@@ -303,51 +304,81 @@ function classifyVo2Max(vo2, age, gender) {
   return 'Very Poor';
 }
 
-// YMCA 3-Minute Step Test. K11 publishes six rating categories — Excellent,
-// Good, Above Average, Average, Below Average, Poor — by age and sex for ages
-// 18–55 only, with no VO2max conversion. Bands below are the published
-// whole-bpm ranges, written as closed integer intervals exactly as printed:
-// `<79` becomes 40–78, `79–89` stays 79–89. Poor is the open-ended top
-// category, so it runs to 220 (the physiological guard). One source gap is
-// preserved rather than papered over: the female 46–55 row jumps from
-// "Excellent <94" to "Good 95–104", so 94 bpm is in neither band and returns
-// no category. A non-integer reading is not one of the published whole-bpm
-// bands either.
+// YMCA 3-Minute Step Test. K11 publishes seven rating categories — Excellent,
+// Good, Above Average, Average, Below Average, Poor, Very Poor — by age and sex
+// in six bands (18–25 through 65+), with no VO2max conversion. Bands below are
+// the published whole-bpm ranges as closed integer intervals exactly as
+// printed: `<79` becomes 40–78, `79–89` stays 79–89. Very Poor is the
+// open-ended top category, so it runs to 220 (the physiological guard).
+// Printed gaps are preserved rather than papered over: female 46–55 jumps from
+// "Excellent <94" to "Good 95–104", and male 56–65 / 65+ jump from Below
+// Average 113–120 to Poor 123–132, so those readings return no category. The
+// source prints both "56–65" and "65+"; the overlap at 65 resolves to 56–65 so
+// the bands stay contiguous like the earlier ones. A non-integer reading is not
+// one of the published whole-bpm bands either.
 const YMCA_STEP_RECOVERY_NORMS = {
   Male: {
     '18-25': [
       ['Excellent', 40, 78], ['Good', 79, 89], ['Above Average', 90, 99],
-      ['Average', 100, 105], ['Below Average', 106, 116], ['Poor', 117, 220],
+      ['Average', 100, 105], ['Below Average', 106, 116], ['Poor', 117, 128],
+      ['Very Poor', 129, 220],
     ],
     '26-35': [
       ['Excellent', 40, 80], ['Good', 81, 89], ['Above Average', 90, 99],
-      ['Average', 100, 107], ['Below Average', 108, 117], ['Poor', 118, 220],
+      ['Average', 100, 107], ['Below Average', 108, 117], ['Poor', 118, 128],
+      ['Very Poor', 129, 220],
     ],
     '36-45': [
       ['Excellent', 40, 82], ['Good', 83, 96], ['Above Average', 97, 103],
-      ['Average', 104, 112], ['Below Average', 113, 119], ['Poor', 120, 220],
+      ['Average', 104, 112], ['Below Average', 113, 119], ['Poor', 120, 130],
+      ['Very Poor', 131, 220],
     ],
     '46-55': [
       ['Excellent', 40, 86], ['Good', 87, 97], ['Above Average', 98, 105],
-      ['Average', 106, 116], ['Below Average', 117, 122], ['Poor', 123, 220],
+      ['Average', 106, 116], ['Below Average', 117, 122], ['Poor', 123, 132],
+      ['Very Poor', 133, 220],
+    ],
+    '56-65': [
+      ['Excellent', 40, 85], ['Good', 86, 97], ['Above Average', 98, 103],
+      ['Average', 104, 112], ['Below Average', 113, 120], ['Poor', 123, 132],
+      ['Very Poor', 133, 220],
+    ],
+    '66+': [
+      ['Excellent', 40, 87], ['Good', 88, 96], ['Above Average', 97, 103],
+      ['Average', 104, 113], ['Below Average', 114, 120], ['Poor', 123, 132],
+      ['Very Poor', 133, 220],
     ],
   },
   Female: {
     '18-25': [
       ['Excellent', 40, 84], ['Good', 85, 98], ['Above Average', 99, 108],
-      ['Average', 109, 117], ['Below Average', 118, 126], ['Poor', 127, 220],
+      ['Average', 109, 117], ['Below Average', 118, 126], ['Poor', 127, 140],
+      ['Very Poor', 141, 220],
     ],
     '26-35': [
       ['Excellent', 40, 87], ['Good', 88, 99], ['Above Average', 100, 111],
-      ['Average', 112, 119], ['Below Average', 120, 126], ['Poor', 127, 220],
+      ['Average', 112, 119], ['Below Average', 120, 126], ['Poor', 127, 138],
+      ['Very Poor', 139, 220],
     ],
     '36-45': [
       ['Excellent', 40, 89], ['Good', 90, 102], ['Above Average', 103, 110],
-      ['Average', 111, 118], ['Below Average', 119, 128], ['Poor', 129, 220],
+      ['Average', 111, 118], ['Below Average', 119, 128], ['Poor', 129, 140],
+      ['Very Poor', 141, 220],
     ],
     '46-55': [
       ['Excellent', 40, 93], ['Good', 95, 104], ['Above Average', 105, 115],
-      ['Average', 116, 120], ['Below Average', 121, 126], ['Poor', 127, 220],
+      ['Average', 116, 120], ['Below Average', 121, 126], ['Poor', 127, 135],
+      ['Very Poor', 136, 220],
+    ],
+    '56-65': [
+      ['Excellent', 40, 94], ['Good', 95, 104], ['Above Average', 105, 112],
+      ['Average', 113, 118], ['Below Average', 119, 128], ['Poor', 129, 139],
+      ['Very Poor', 140, 220],
+    ],
+    '66+': [
+      ['Excellent', 40, 89], ['Good', 90, 102], ['Above Average', 103, 115],
+      ['Average', 116, 122], ['Below Average', 123, 128], ['Poor', 129, 134],
+      ['Very Poor', 135, 220],
     ],
   },
 };
@@ -359,6 +390,8 @@ function recoveryAgeGroup(age) {
   if (age >= 26 && age <= 35) return '26-35';
   if (age >= 36 && age <= 45) return '36-45';
   if (age >= 46 && age <= 55) return '46-55';
+  if (age >= 56 && age <= 65) return '56-65';
+  if (age >= 66) return '66+';
   return null;
 }
 
@@ -415,21 +448,19 @@ const K11_STRENGTH_NORMS = {
     },
   },
   Female: {
-    // The supplied female tables stop at the 20th percentile. No 10th-percentile
-    // row is invented; a lower ratio is reported as below the supported range.
     'Bench Press': {
-      '20-29': [[90, 0.90], [80, 0.80], [70, 0.74], [60, 0.70], [50, 0.65], [40, 0.59], [30, 0.56], [20, 0.51]],
-      '30-39': [[90, 0.76], [80, 0.70], [70, 0.63], [60, 0.60], [50, 0.57], [40, 0.53], [30, 0.51], [20, 0.47]],
-      '40-49': [[90, 0.71], [80, 0.62], [70, 0.57], [60, 0.54], [50, 0.52], [40, 0.50], [30, 0.47], [20, 0.43]],
-      '50-59': [[90, 0.61], [80, 0.55], [70, 0.52], [60, 0.48], [50, 0.46], [40, 0.44], [30, 0.42], [20, 0.39]],
-      '60+':   [[90, 0.64], [80, 0.54], [70, 0.51], [60, 0.47], [50, 0.45], [40, 0.43], [30, 0.40], [20, 0.38]],
+      '20-29': [[90, 0.90], [80, 0.80], [70, 0.74], [60, 0.70], [50, 0.65], [40, 0.59], [30, 0.56], [20, 0.51], [10, 0.48]],
+      '30-39': [[90, 0.76], [80, 0.70], [70, 0.63], [60, 0.60], [50, 0.57], [40, 0.53], [30, 0.51], [20, 0.47], [10, 0.42]],
+      '40-49': [[90, 0.71], [80, 0.62], [70, 0.57], [60, 0.54], [50, 0.52], [40, 0.50], [30, 0.47], [20, 0.43], [10, 0.38]],
+      '50-59': [[90, 0.61], [80, 0.55], [70, 0.52], [60, 0.48], [50, 0.46], [40, 0.44], [30, 0.42], [20, 0.39], [10, 0.37]],
+      '60+':   [[90, 0.64], [80, 0.54], [70, 0.51], [60, 0.47], [50, 0.45], [40, 0.43], [30, 0.40], [20, 0.38], [10, 0.33]],
     },
     'Leg Press': {
-      '20-29': [[90, 1.82], [80, 1.68], [70, 1.58], [60, 1.50], [50, 1.44], [40, 1.37], [30, 1.27], [20, 1.22]],
-      '30-39': [[90, 1.61], [80, 1.47], [70, 1.39], [60, 1.33], [50, 1.27], [40, 1.21], [30, 1.15], [20, 1.09]],
-      '40-49': [[90, 1.48], [80, 1.37], [70, 1.29], [60, 1.23], [50, 1.18], [40, 1.13], [30, 1.08], [20, 1.02]],
-      '50-59': [[90, 1.37], [80, 1.25], [70, 1.17], [60, 1.10], [50, 1.05], [40, 0.99], [30, 0.95], [20, 0.88]],
-      '60+':   [[90, 1.32], [80, 1.18], [70, 1.13], [60, 1.04], [50, 0.99], [40, 0.93], [30, 0.88], [20, 0.85]],
+      '20-29': [[90, 1.82], [80, 1.68], [70, 1.58], [60, 1.50], [50, 1.44], [40, 1.37], [30, 1.27], [20, 1.22], [10, 1.14]],
+      '30-39': [[90, 1.61], [80, 1.47], [70, 1.39], [60, 1.33], [50, 1.27], [40, 1.21], [30, 1.15], [20, 1.09], [10, 1.00]],
+      '40-49': [[90, 1.48], [80, 1.37], [70, 1.29], [60, 1.23], [50, 1.18], [40, 1.13], [30, 1.08], [20, 1.02], [10, 0.94]],
+      '50-59': [[90, 1.37], [80, 1.25], [70, 1.17], [60, 1.10], [50, 1.05], [40, 0.99], [30, 0.95], [20, 0.88], [10, 0.78]],
+      '60+':   [[90, 1.32], [80, 1.18], [70, 1.13], [60, 1.04], [50, 0.99], [40, 0.93], [30, 0.88], [20, 0.85], [10, 0.72]],
     },
   },
 };
