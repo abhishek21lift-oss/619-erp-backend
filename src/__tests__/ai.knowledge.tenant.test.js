@@ -151,8 +151,9 @@ describe('retrieveContext tenant isolation', () => {
     await expect(retrieveContext({ organizationId: 'org-a', query: 'warm up' }))
       .rejects.toMatchObject({ code: 'RAG_UNAVAILABLE' });
 
-    // The ledger still notes the outage (call #1... no: search = call #1, ledger = #2).
-    expect(pool.query.mock.calls[1][0]).toContain('ai_retrieval_log');
+    // Search = call #0, staleness probe = #1, ledger = #2. The probe runs even
+    // though the search failed; it is not what turns the failure into an outage.
+    expect(pool.query.mock.calls[2][0]).toContain('ai_retrieval_log');
   });
 
   test('a genuinely empty knowledge base still returns [] — the honest zero', async () => {
@@ -220,18 +221,43 @@ describe('embedding model provenance (migration 207)', () => {
       .resolves.toEqual([]);
   });
 
-  test('a hit short-circuits the probe — no extra query on the happy path', async () => {
-    pool.query.mockResolvedValueOnce({ rows: [CHUNK()] });
+  test('the probe runs even when there are hits — mixed corpora are not silently partial', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [CHUNK()] })   // hits from the current model
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })  // no stale chunks
+      .mockResolvedValueOnce({ rows: [] });         // ledger
 
     const rows = await retrieveContext({ organizationId: 'org-a', query: 'warm up' });
 
     expect(rows).toHaveLength(1);
-    // Search + the ledger's 'ok' row; no staleness probe.
-    expect(pool.query).toHaveBeenCalledTimes(2);
-    const [sql, params] = pool.query.mock.calls[1];
+    expect(pool.query).toHaveBeenCalledTimes(3);
+    // The probe is not conditional on zero hits: a hit from the current model
+    // says nothing about documents the old model embedded and this query
+    // therefore could not see.
+    expect(pool.query.mock.calls[1][0]).toContain('c.embedding_model <> $2');
+
+    const [sql, params] = pool.query.mock.calls[2];
     expect(sql).toContain('ai_retrieval_log');
     expect(params[3]).toBe('ok');            // retrieval outcome as a bound param
     expect(params[4]).toEqual(['doc-1']);
+  });
+
+  test('a mixed corpus is reported as stale even when some chunks matched', async () => {
+    // The exact silent-partial case: the query found a passage from a
+    // reindexed document, so the old code declared success and never looked
+    // for the documents still embedded by the previous model.
+    pool.query
+      .mockResolvedValueOnce({ rows: [CHUNK()] })    // a current-model hit
+      .mockResolvedValueOnce({ rows: [{ n: 3 }] })   // three stale chunks exist
+      .mockResolvedValueOnce({ rows: [] });          // ledger
+
+    await expect(retrieveContext({ organizationId: 'org-a', query: 'warm up' }))
+      .rejects.toMatchObject({ code: 'RAG_STALE_INDEX', staleChunks: 3 });
+
+    const [sql, params] = pool.query.mock.calls[2];
+    expect(sql).toContain('ai_retrieval_log');
+    expect(params[3]).toBe('stale');
+    expect(params[4]).toEqual(['doc-1']); // what the partial search did find
   });
 
   test('chunks below the similarity threshold are dropped', async () => {
@@ -283,7 +309,8 @@ describe('approved-corpus gate (232_mpts_knowledge_lifecycle)', () => {
 
     await retrieveContext({ organizationId: 'org-a', query: 'warm up', topK: 5 });
 
-    const [sql, params] = pool.query.mock.calls[1];
+    // Search = #0, staleness probe = #1, ledger = #2.
+    const [sql, params] = pool.query.mock.calls[2];
     expect(sql).toContain('ai_retrieval_log');
     // The corpus version is computed from approved global docs, in-ledger.
     expect(sql).toContain("approval_status = 'approved' AND is_global = TRUE");

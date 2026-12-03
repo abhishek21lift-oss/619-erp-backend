@@ -93,25 +93,56 @@ async function ingestDocument(documentId) {
 
     const vectors = await embedBatch(chunks);
 
-    await pool.query('DELETE FROM ai_document_chunks WHERE document_id = $1', [documentId]);
-    for (let i = 0; i < chunks.length; i++) {
-      await pool.query(
-        `INSERT INTO ai_document_chunks (document_id, organization_id, chunk_index, content, embedding, token_count, embedding_model)
-         VALUES ($1, $2, $3, $4, $5::vector, $6, $7)`,
-        [documentId, doc.organization_id, i, chunks[i], toVectorLiteral(vectors[i]), Math.ceil(chunks[i].length / 4), EMBEDDING_MODEL]
+    // Replace the chunks in ONE transaction. The previous delete-then-insert on
+    // the pool left a reindex with no index if it failed midway, and two
+    // requests could interleave into duplicate (document_id, chunk_index)
+    // rows. The transaction-scoped advisory lock serialises concurrent ingests
+    // of the same document; migration 302 adds the unique index backstop.
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [documentId]);
+      await client.query('DELETE FROM ai_document_chunks WHERE document_id = $1', [documentId]);
+      for (let i = 0; i < chunks.length; i++) {
+        await client.query(
+          `INSERT INTO ai_document_chunks (document_id, organization_id, chunk_index, content, embedding, token_count, embedding_model)
+           VALUES ($1, $2, $3, $4, $5::vector, $6, $7)`,
+          [documentId, doc.organization_id, i, chunks[i], toVectorLiteral(vectors[i]), Math.ceil(chunks[i].length / 4), EMBEDDING_MODEL]
+        );
+      }
+      await client.query(
+        `UPDATE ai_documents SET status = 'ready', chunk_count = $2, error_message = NULL, updated_at = NOW() WHERE id = $1`,
+        [documentId, chunks.length]
       );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    await pool.query(
-      `UPDATE ai_documents SET status = 'ready', chunk_count = $2, error_message = NULL, updated_at = NOW() WHERE id = $1`,
-      [documentId, chunks.length]
-    );
     logger.info({ documentId, chunks: chunks.length }, 'ai_knowledge_ingest_complete');
   } catch (err) {
     logger.error({ documentId, err: err.message }, 'ai_knowledge_ingest_failed');
+    // The transaction rolled back, so a previously indexed document still has
+    // its old chunks. Marking it 'failed' would take a good index out of
+    // service because a reindex failed. "Complete" is checked against the
+    // count recorded by the last successful ingest: a legacy half-written
+    // index (fewer rows than chunk_count) must not be promoted to ready.
+    // Read both counts in one snapshot — `doc.chunk_count` was read before
+    // the lock, so a concurrent successful reindex may have moved it on.
+    const { rows: state } = await pool.query(
+      `SELECT d.chunk_count AS expected,
+              (SELECT COUNT(*)::int FROM ai_document_chunks c WHERE c.document_id = d.id) AS actual
+         FROM ai_documents d WHERE d.id = $1`, [documentId]
+    ).catch(() => ({ rows: [] }));
+    const current = state[0];
+    const status = current && current.actual > 0 && current.actual === current.expected
+      ? 'ready'
+      : 'failed';
     await pool.query(
-      `UPDATE ai_documents SET status = 'failed', error_message = $2, updated_at = NOW() WHERE id = $1`,
-      [documentId, err.message.slice(0, 500)]
+      `UPDATE ai_documents SET status = $2, error_message = $3, updated_at = NOW() WHERE id = $1`,
+      [documentId, status, err.message.slice(0, 500)]
     ).catch(() => {});
   }
 }
@@ -213,9 +244,33 @@ async function retrieveContext({ organizationId, query, topK = DEFAULT_TOP_K, si
       throw new RagUnavailableError(err.message);
     }
 
+    // The staleness probe runs on EVERY retrieval, not only after a zero. A
+    // hit from the current model says nothing about chunks the previous model
+    // embedded: this query cannot compare those vectors, so it cannot see
+    // them, and returning the hits as a complete answer is silent partial
+    // grounding.
+    // The probe is a diagnostic. If it cannot run, the search result is still
+    // the best answer available — do not manufacture an outage.
+    // shortcut: this counts eligible chunks on every retrieval; add a cached
+    // per-corpus stamp if a studio's chunk count reaches six figures.
+    const staleProbe = async () => {
+      try {
+        return await pool.query(STALE_COUNT_SQL, [organizationId, EMBEDDING_MODEL]);
+      } catch (err) {
+        logger.warn({ err: err.message }, 'ai_knowledge_stale_probe_failed');
+        return { rows: [] };
+      }
+    };
+
     let rows;
+    let staleRows;
     try {
-      ({ rows } = await pool.query(SIMILARITY_SQL, [toVectorLiteral(queryVector), organizationId, topK, EMBEDDING_MODEL]));
+      const [searchResult, staleResult] = await Promise.all([
+        pool.query(SIMILARITY_SQL, [toVectorLiteral(queryVector), organizationId, topK, EMBEDDING_MODEL]),
+        staleProbe(),
+      ]);
+      rows = searchResult.rows;
+      staleRows = staleResult?.rows ?? [];
     } catch (err) {
       // A database failure during retrieval is the same class of event as an
       // embed failure, and was previously not caught here at all — it surfaced
@@ -226,34 +281,20 @@ async function retrieveContext({ organizationId, query, topK = DEFAULT_TOP_K, si
     }
 
     const hits = rows.filter((r) => Number(r.similarity) >= similarityThreshold);
+    const stale = staleRows[0]?.n ?? 0;
+    if (stale > 0) {
+      logger.error({ model: EMBEDDING_MODEL, stale, hits: hits.length }, 'ai_knowledge_stale_index');
+      await logRetrieval('stale', hits.map((r) => r.document_id));
+      throw new RagStaleIndexError(EMBEDDING_MODEL, stale);
+    }
+
     if (hits.length) {
       await logRetrieval('ok', hits.map((r) => r.document_id));
       return hits;
     }
 
-  // Nothing came back. Before reporting the honest zero, check whether the
-  // studio DOES have documents that were simply embedded by another model —
-  // filtered out above because their vectors are not comparable with this
-  // query's. That is a stale index needing a reindex, not an empty one, and
-  // saying "you have nothing on this" would be the same lie this module was
-  // just fixed to stop telling.
-  try {
-    const { rows: staleRows } = await pool.query(STALE_COUNT_SQL, [organizationId, EMBEDDING_MODEL]);
-    const stale = staleRows[0]?.n ?? 0;
-    if (stale > 0) {
-      logger.error({ model: EMBEDDING_MODEL, stale }, 'ai_knowledge_stale_index');
-      await logRetrieval('stale');
-      throw new RagStaleIndexError(EMBEDDING_MODEL, stale);
-    }
-  } catch (err) {
-    if (err instanceof RagStaleIndexError) throw err;
-    // The staleness probe is a diagnostic. If it cannot run, the honest zero
-    // above is still the best answer available — do not manufacture an outage.
-    logger.warn({ err: err.message }, 'ai_knowledge_stale_probe_failed');
-  }
-
-  await logRetrieval('empty');
-  return hits;
+    await logRetrieval('empty');
+    return hits;
   }
 
   return runRetrieval();
