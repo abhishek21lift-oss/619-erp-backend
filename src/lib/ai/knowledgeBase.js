@@ -328,7 +328,15 @@ const SIMILARITY_SQL = `
       AND d.approval_status = 'approved'
       AND (d.is_global = TRUE OR d.organization_id = $2)
       AND c.embedding_model = $4
-    ORDER BY c.embedding <=> $1::vector ASC
+    -- Order by the similarity expression, not by the raw distance. The IVFFlat
+    -- index only serves \`ORDER BY embedding <=> q ASC\`, and its default
+    -- ivfflat.probes = 1 scans ONE of the index's 100 lists. That approximation
+    -- dropped the K11 weekly-schedule chunk (exact rank #6) from every workout
+    -- retrieval, so the model was told the intensity but never the week.
+    -- Sorting \`1 - distance\` keeps the scan exact at this corpus size.
+    -- shortcut: exact scan; past ~100k chunks, rebuild the index with
+    -- lists ≈ rows/1000 and tune ivfflat.probes instead.
+    ORDER BY 1 - (c.embedding <=> $1::vector) DESC
     LIMIT $3`;
 
 // Chunks this caller could otherwise have read, held back only because a

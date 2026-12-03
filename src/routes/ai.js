@@ -312,10 +312,10 @@ function ragResultState(chunks, err, org) {
   return chunks.length ? 'ok' : (!org ? 'skipped' : 'empty');
 }
 
-async function retrieveRagChunks(org, query, logKey, stats = null, { route = 'internal', userId = null } = {}) {
+async function retrieveRagChunks(org, query, logKey, stats = null, { route = 'internal', userId = null, topK = undefined } = {}) {
   const startedAt = Date.now();
   try {
-    const chunks = await retrieveContext({ organizationId: org, query, route, userId });
+    const chunks = await retrieveContext({ organizationId: org, query, route, userId, topK });
     if (stats) stats.rag = { latencyMs: Date.now() - startedAt, failed: false, state: ragResultState(chunks, null, org) };
     return chunks;
   } catch (err) {
@@ -424,7 +424,7 @@ async function retrieveExerciseLibrary({ organizationId, limit = 1200 }, stats =
 //
 // `options.retrievalStats` (optional out-param) collects retrieval
 // latency/failure metadata for the ai_generate_rag_retrieval event.
-async function loadAuthoritativeClient(client_id, org, { ragQuery = null, ragRoute = 'internal', withExerciseLibrary = false, ragUserId = null, retrievalStats = null, withTwin = false } = {}) {
+async function loadAuthoritativeClient(client_id, org, { ragQuery = null, ragTopK = undefined, ragRoute = 'internal', withExerciseLibrary = false, ragUserId = null, retrievalStats = null, withTwin = false } = {}) {
   // Parent first — the same org-scoped gate the shared loader uses — so the
   // knowledge-base reads below only ever run after the client is confirmed.
   const client = await loadClientRow(client_id, org);
@@ -449,7 +449,7 @@ async function loadAuthoritativeClient(client_id, org, { ragQuery = null, ragRou
       landmarks: withTwin,
     }),
     ...(typeof query === 'string' && query.trim()
-      ? [retrieveRagChunks(org, query, 'ai_client_context_rag_failed', retrievalStats, { route: ragRoute, userId: ragUserId })]
+      ? [retrieveRagChunks(org, query, 'ai_client_context_rag_failed', retrievalStats, { route: ragRoute, userId: ragUserId, topK: ragTopK })]
       : []),
     ...(withExerciseLibrary
       ? [retrieveExerciseLibrary({ organizationId: org }, retrievalStats)]
@@ -1140,6 +1140,11 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
       ].filter(Boolean).join(': '),
       ragRoute: 'workout.generate',
       ragUserId: req.user?.id,
+      // Eight, not the default five: measured against the production corpus,
+      // the K11 weekly-schedule table is the sixth passage. With five the
+      // model was handed intensity and exercise prose but never the day-by-day
+      // schedule it was told to follow, and it invented a six-day split.
+      ragTopK: 8,
       withExerciseLibrary: true,
       retrievalStats,
       withTwin: true,
