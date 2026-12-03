@@ -978,7 +978,10 @@ describe('RAG: authorized knowledge in workout/generate', () => {
     const system = systemPromptOf(routedStream.mock.calls[0][0]);
     expect(system).toContain('training-level reference RM range');
     expect(system).toContain('progression_notes');
-    expect(system).toContain('Super Advanced');
+    // Level names change with the corpus; the rule is level-generic. A
+    // hard-coded "Super Advanced" sentence contradicted the K11 corpus,
+    // where Advanced itself has a documented six-day split.
+    expect(system).toContain('documented for one training level is not a schedule for another');
   });
 
   test('workout retrieval failure suppression moved to the MPTS gate', () => {
