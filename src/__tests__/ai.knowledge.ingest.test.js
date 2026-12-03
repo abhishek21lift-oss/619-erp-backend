@@ -36,10 +36,14 @@ const { ingestDocument } = require('../lib/ai/knowledgeBase');
 const DOC = {
   id: 'doc-1',
   organization_id: 'org-1',
+  title: 'K11 - Body Part 2: Legs',
   file_key: 'knowledge/doc-1.pdf',
   mime_type: 'application/pdf',
   chunk_count: 2,
 };
+
+const LONG_A = 'first chunk with enough English letters to pass the embedding filter';
+const LONG_B = 'second chunk with enough English letters to pass the filter as well';
 
 const sqlsOf = (fn) => fn.mock.calls.map(([sql]) => String(sql).trim());
 
@@ -57,7 +61,7 @@ beforeEach(() => {
   pool.connect.mockReset();
   getFileBuffer.mockResolvedValue(Buffer.from('document bytes'));
   extractText.mockResolvedValue('A cancellation policy with enough text to chunk. '.repeat(10));
-  chunkText.mockReturnValue(['first chunk', 'second chunk']);
+  chunkText.mockReturnValue([LONG_A, LONG_B]);
   embedBatch.mockResolvedValue([
     new Array(384).fill(0.1),
     new Array(384).fill(0.2),
@@ -148,5 +152,45 @@ describe('atomic chunk replacement', () => {
 
     const update = pool.query.mock.calls.find(([sql]) => /UPDATE ai_documents SET status = \$2/.test(sql));
     expect(update[1][1]).toBe('failed');
+  });
+
+  test('embeds the title with each chunk and drops unreadable ones', async () => {
+    // The bilingual K11 decks extract their Hindi column as KrutiDev
+    // mojibake; those chunks outranked real content for short queries.
+    const garbage = 'में सहाय्य वास्र्स लॅर्रा ड्र लस फ़फ़मर का ग्रेर् र ट्र ो कॅन्र्र';
+    chunkText.mockReturnValue([LONG_A, garbage, LONG_B]);
+    const client = mockClient();
+    pool.connect.mockResolvedValue(client);
+
+    await ingestDocument('doc-1');
+
+    expect(embedBatch).toHaveBeenCalledWith([
+      `${DOC.title}\n${LONG_A}`,
+      `${DOC.title}\n${LONG_B}`,
+    ]);
+
+    const inserts = client.query.mock.calls.filter(([sql]) => /INSERT INTO ai_document_chunks/.test(sql));
+    expect(inserts).toHaveLength(2);
+    expect(inserts.map(([, params]) => params[2])).toEqual([0, 1]); // indices stay contiguous
+    expect(inserts.map(([, params]) => params[3])).toEqual([LONG_A, LONG_B]); // stored content stays body-only
+
+    const ready = client.query.mock.calls.find(([sql]) => /UPDATE ai_documents SET status = 'ready'/.test(sql));
+    expect(ready[1][1]).toBe(2);
+  });
+
+  test('a document with no usable English text fails instead of indexing noise', async () => {
+    chunkText.mockReturnValue(['में सहाय्य वास्र्स लॅर्रा', 'ड्र लस फ़फ़मर का ग्रेर् र']);
+    pool.query
+      .mockResolvedValueOnce({ rows: [DOC] })
+      .mockResolvedValueOnce({ rows: [{ expected: 0, actual: 0 }] })
+      .mockResolvedValueOnce({ rows: [] });
+
+    await ingestDocument('doc-1');
+
+    expect(embedBatch).not.toHaveBeenCalled();
+    expect(pool.connect).not.toHaveBeenCalled();
+    const update = pool.query.mock.calls.find(([sql]) => /UPDATE ai_documents SET status = \$2/.test(sql));
+    expect(update[1][1]).toBe('failed');
+    expect(update[1][2]).toContain('No usable English text');
   });
 });
