@@ -1,8 +1,8 @@
 # Knowledge atomic reindex + stale detection — deploy preflight (2026-12-03)
 
-Status: code complete, uncommitted, **not deployed**. Nothing in this document
-has been run against production. It is the gate list and order for the deploy
-of the two approved knowledge-base fixes.
+Status: code in PR #390, **not deployed**. The read-only preflight below was
+run against production; no schema change or deploy has happened. It is the
+gate list and order for the deploy of the two approved knowledge-base fixes.
 
 ## What the deploy changes
 
