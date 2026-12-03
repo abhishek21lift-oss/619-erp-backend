@@ -59,6 +59,10 @@ const SQUAT = {
   name: 'Barbell Squat', muscle_group: 'Legs', body_part: 'Legs', target_muscle: 'Quadriceps',
   movement_pattern: 'Squat', equipment: 'Barbell', difficulty: 'beginner',
 };
+const ROW = {
+  name: 'Barbell Row', muscle_group: 'Back', body_part: 'Back', target_muscle: 'Lats',
+  movement_pattern: 'Horizontal Pull', equipment: 'Barbell', difficulty: 'beginner',
+};
 
 // The grounding gate refuses a generation the approved corpus cannot ground,
 // so the mock answers the corpus reads the way ai.generators does: one
@@ -79,20 +83,25 @@ const ex = (name) => ({
   rir_or_rpe: 'RIR 2', tempo: '3-1-1-0', rest_seconds: 120,
 });
 
-const planWith = (names) => ({
-  name: 'Block', description: 'x', goal: 'muscle_gain', level: 'intermediate',
-  weeks: 8, days_per_week: names.length, equipment: ['Barbell'],
-  warm_up: 'ramp sets', cool_down: 'stretch',
-  progression_notes: 'add 2.5kg weekly',
-  weekly_schedule: Object.fromEntries(
-    names.map((n, i) => [['Monday', 'Thursday'][i] || `Day${i}`,
-      { name: 'S', focus: 'f', exercises: [ex(n)] }]),
-  ),
-  nutrition_notes: '',
-});
+const planWith = (days) => {
+  // A day is one name, or the names of a session that covers more than one
+  // family (an upper day is not upper with pulling alone).
+  const week = days.map((d) => (Array.isArray(d) ? d : [d]));
+  return {
+    name: 'Block', description: 'x', goal: 'muscle_gain', level: 'intermediate',
+    weeks: 8, days_per_week: week.length, equipment: ['Barbell'],
+    warm_up: 'ramp sets', cool_down: 'stretch',
+    progression_notes: 'add 2.5kg weekly',
+    weekly_schedule: Object.fromEntries(
+      week.map((names, i) => [['Monday', 'Thursday'][i] || `Day${i}`,
+        { name: 'S', focus: 'f', exercises: names.map(ex) }]),
+    ),
+    nutrition_notes: '',
+  };
+};
 
-/** Shoulder pain on the mobility screen: blocks Bench Press, allows the squat. */
-function mockDb({ history = [] } = {}) {
+/** Shoulder pain on the mobility screen: blocks pressing, allows the squat and row. */
+function mockDb({ history = [], shoulderPain = true } = {}) {
   pool.query.mockReset();
   pool.query.mockImplementation((sql) => {
     // Programming memory: the proposal ledger this generation reads and writes.
@@ -109,11 +118,11 @@ function mockDb({ history = [] } = {}) {
         : /FROM pt_parq_forms/.test(sql)
           ? [{ workout_gate_status: 'cleared', past_history: {}, current_health: {} }]
           : /FROM pt_mobility_performance_assessments/.test(sql)
-            ? [{ body_regions: regions({ Shoulders: { pain: true } }) }]
+            ? [{ body_regions: regions(shoulderPain ? { Shoulders: { pain: true } } : {}) }]
             // The audit's own library lookup, by normalised name — a different
             // query from the prompt's retrieval, and the one that makes
             // "was a blocked exercise prescribed" answerable at all.
-            : /FROM exercises\s+WHERE/.test(sql) ? [BENCH, SQUAT]
+            : /FROM exercises\s+WHERE/.test(sql) ? [BENCH, SQUAT, ROW]
               : /FROM exercises e/.test(sql) ? []
                 : /FROM pt_goals/.test(sql) ? [GOAL]
                   : /FROM pt_assessments/.test(sql) ? [ASSESSMENT]
@@ -230,7 +239,12 @@ describe('a plan that prescribes a blocked exercise', () => {
 
 describe('a clean plan', () => {
   it('is not sent for revision at all', async () => {
-    routedStream.mockReturnValue(streamOnce(JSON.stringify(planWith(['Barbell Squat', 'Barbell Squat']))));
+    // A week the client can actually train: lower, then upper. No shoulder
+    // pain in this fixture, because the pressed upper day is the point.
+    mockDb({ shoulderPain: false });
+    routedStream.mockReturnValue(streamOnce(JSON.stringify(planWith([
+      ['Barbell Squat'], ['Bench Press', 'Barbell Row'],
+    ]))));
     const res = await request(app).post('/api/ai/workout/generate').send(BODY);
 
     const done = doneOf(res.text);
@@ -244,10 +258,13 @@ describe('a clean plan', () => {
 
 describe('the second opinion is advisory', () => {
   it('keeps the rules and the critic in separate fields', async () => {
-    routedStream.mockReturnValue(streamOnce(JSON.stringify(planWith(['Barbell Squat', 'Barbell Squat']))));
+    mockDb({ shoulderPain: false });
+    routedStream.mockReturnValue(streamOnce(JSON.stringify(planWith([
+      ['Barbell Squat'], ['Bench Press', 'Barbell Row'],
+    ]))));
     routedChat.mockResolvedValue({
       content: JSON.stringify({
-        critique: [{ severity: 'medium', point: 'No horizontal pulling all week', because: 'both days are squat-led' }],
+        critique: [{ severity: 'medium', point: 'Only one lower-body day', because: 'the upper day carries no leg work' }],
         verdict: 'workable',
       }),
       model: 'm',
@@ -258,7 +275,7 @@ describe('the second opinion is advisory', () => {
     // volume looks high to me" teaches the reader to skim both.
     expect(done.audit.violations).toEqual([]);
     expect(done.critique).toEqual([
-      { severity: 'medium', point: 'No horizontal pulling all week', because: 'both days are squat-led' },
+      { severity: 'medium', point: 'Only one lower-body day', because: 'the upper day carries no leg work' },
     ]);
     expect(done.critique_verdict).toBe('workable');
   });
@@ -291,7 +308,10 @@ describe('the second opinion is advisory', () => {
 
 describe('what the audit could not check', () => {
   it('reports an exercise the library does not hold, rather than clearing it', async () => {
-    routedStream.mockReturnValue(streamOnce(JSON.stringify(planWith(['Overhead Press', 'Barbell Squat']))));
+    mockDb({ shoulderPain: false });
+    routedStream.mockReturnValue(streamOnce(JSON.stringify(planWith([
+      ['Overhead Press', 'Barbell Squat'], ['Bench Press', 'Barbell Row'],
+    ]))));
     const done = doneOf((await request(app).post('/api/ai/workout/generate').send(BODY)).text);
 
     // Fuzzy matching resolves this to "Overhead Lat" in the real library — a
