@@ -252,6 +252,22 @@ describe('results', () => {
     expect(res.body.data.chunks).toEqual([]);
     // And the caller can still tell the difference — the library is not empty.
     expect(res.body.data.documents_available).toBe(3);
+    expect(res.body.data.retrieval).toBe('unavailable');
+  });
+
+  test('a stale index is reported as stale, not as an outage', async () => {
+    // Both leave chunks empty, but only one is fixed by waiting. "Unavailable"
+    // invites a retry; "stale" tells the studio to reindex.
+    mockDocCount(3);
+    mockRetrieve.mockRejectedValue(Object.assign(new Error('index is stale'), {
+      code: 'RAG_STALE_INDEX',
+    }));
+
+    const res = await request(app()).get('/api/ai/knowledge/search').query({ q: 'refunds' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.chunks).toEqual([]);
+    expect(res.body.data.retrieval).toBe('stale');
   });
 });
 

@@ -213,12 +213,12 @@ router.get('/search', auth, requireTrainer, async (req, res) => {
   );
   const documentsAvailable = countRows[0]?.n ?? 0;
 
-  // Three outcomes, three answers. `documents_available` above already
+  // Four outcomes, four answers. `documents_available` above already
   // separated "nothing uploaded" from "nothing matched"; `retrieval` adds the
-  // third, which had been indistinguishable from the second: the search did
-  // not run at all. Reporting an outage as an empty result is how a studio
-  // gets told it has no refund policy when it has one — the same mistake the
-  // count above exists to prevent, one layer further down.
+  // ones that had been indistinguishable from "nothing matched": the search
+  // did not run at all, or it ran over an index that is only partly rebuilt.
+  // Reporting either as an empty result is how a studio gets told it has no
+  // refund policy when it has one.
   let chunks = [];
   let retrieval = 'ok';
   try {
@@ -228,8 +228,9 @@ router.get('/search', auth, requireTrainer, async (req, res) => {
     });
   } catch (err) {
     // Still not a 500: a cold embedding model is not a reason to break a
-    // search box. But the caller is told, rather than shown a clean zero.
-    retrieval = 'unavailable';
+    // search box. But the caller is told which failure it was — "unavailable"
+    // invites a retry, "stale" says the index needs rebuilding.
+    retrieval = err?.code === 'RAG_STALE_INDEX' ? 'stale' : 'unavailable';
     logger.warn({ err: err.message, retrieval }, 'ai_knowledge_search_failed');
   }
 
@@ -245,7 +246,8 @@ router.get('/search', auth, requireTrainer, async (req, res) => {
       })),
       documents_available: documentsAvailable,
       // 'ok' — the search ran. 'unavailable' — it did not, so an empty
-      // `chunks` says nothing about what this studio has on file.
+      // `chunks` says nothing about what this studio has on file. 'stale' —
+      // it ran, but part of the index still needs re-embedding.
       retrieval,
       scope: 'organization',
     },
