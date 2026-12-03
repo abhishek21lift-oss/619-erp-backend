@@ -40,7 +40,32 @@ function chunkText(text, opts = {}) {
 
   const chunks = [];
   let current = '';
+
+  // The overlap tail must start at a word boundary. A raw character slice
+  // left 334 of 510 production chunks beginning mid-word ("0_8 word0_9 …"),
+  // which degrades both the embedding and the text the model reads.
+  const overlapTail = (text) => {
+    const start = Math.max(0, text.length - overlap);
+    const space = text.indexOf(' ', start);
+    return space === -1 ? '' : text.slice(space + 1);
+  };
+
   for (const unit of units) {
+    // A Markdown heading starts a new chunk. Otherwise a heading that lands
+    // near a chunk boundary is cut by the overlap and loses its qualifier:
+    // "### 3.4 Super Advanced Template" became "Advanced Template", and the
+    // model read a super-advanced six-day split as the advanced schedule.
+    if (/^#{1,6}\s+\S/.test(unit)) {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+      if (unit.length <= chunkSize) {
+        current = unit;
+        continue;
+      }
+    }
+
     // A single unit longer than chunkSize (rare: an unbroken table/URL/etc.)
     // — hard-cut it rather than let one chunk balloon past the embedding
     // model's effective context.
@@ -54,11 +79,11 @@ function chunkText(text, opts = {}) {
 
     const candidate = current ? `${current} ${unit}` : unit;
     if (candidate.length > chunkSize) {
+      const tail = overlapTail(current);
       chunks.push(current);
       // Start the next chunk with the tail of the previous one (overlap),
       // so a concept split across the boundary still appears whole in one
       // of the two adjacent chunks.
-      const tail = current.slice(Math.max(0, current.length - overlap));
       current = `${tail} ${unit}`.trim();
     } else {
       current = candidate;

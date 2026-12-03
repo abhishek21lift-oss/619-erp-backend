@@ -53,6 +53,7 @@ const express = require('express');
 const pool = require('../db/pool');
 const { routedStream, routedChat } = require('../lib/ai/router');
 const { logUsage } = require('../lib/ai/usage');
+const { embedText } = require('../lib/ai/embeddings');
 
 process.env.OPENROUTER_API_KEY = 'test-key';
 
@@ -945,6 +946,39 @@ describe('RAG: authorized knowledge in workout/generate', () => {
     expect(serialized).not.toContain('client-1');
     expect(serialized).not.toContain('Barbell Back Squat');
     expect(serialized).not.toContain(process.env.OPENROUTER_API_KEY);
+  });
+
+  test('the retrieval query carries the client level and the programming-rule terms', async () => {
+    mockQueries({
+      'FROM pt_clients WHERE id=$1': [{
+        ...CLIENT, workout_experience_level: 'advanced', goal: 'fat_loss', frequency: '6',
+      }],
+    });
+    routedStream.mockReturnValue(streamChunks([JSON.stringify(WORKOUT_PLAN)]));
+
+    const res = await request(app).post('/api/ai/workout/generate').send(SPOOFED_BODY);
+
+    expect(res.status).toBe(200);
+    const query = embedText.mock.calls.at(-1)[0];
+    expect(query).toContain('advanced');
+    expect(query).toMatch(/reference RM range/i);
+    expect(query).toMatch(/weekly schedule/i);
+    // The goal stays in CLIENT FACTS. Adding it to this embedding pulled the
+    // production query away from the schedule tables and below the relevance
+    // threshold, so the retrieval query is methodology-only.
+    expect(query).not.toContain('fat_loss');
+  });
+
+  test('the workout system prompt makes the knowledge-base methodology binding', async () => {
+    mockQueries({});
+    routedStream.mockReturnValue(streamChunks([JSON.stringify(WORKOUT_PLAN)]));
+
+    await request(app).post('/api/ai/workout/generate').send(SPOOFED_BODY);
+
+    const system = systemPromptOf(routedStream.mock.calls[0][0]);
+    expect(system).toContain('training-level reference RM range');
+    expect(system).toContain('progression_notes');
+    expect(system).toContain('Super Advanced');
   });
 
   test('workout retrieval failure suppression moved to the MPTS gate', () => {
