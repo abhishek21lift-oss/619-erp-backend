@@ -969,6 +969,20 @@ describe('RAG: authorized knowledge in workout/generate', () => {
     expect(query).not.toContain('fat_loss');
   });
 
+  test('the workout retrieval asks for enough passages to reach the weekly schedule', async () => {
+    // Production showed the failure: the exact ranking puts the K11 weekly
+    // schedule at #6, so a top-5 retrieval never sent it to the model and the
+    // plan invented a six-day resistance week. The workout path asks for eight.
+    mockQueries({});
+    routedStream.mockReturnValue(streamChunks([JSON.stringify(WORKOUT_PLAN)]));
+
+    await request(app).post('/api/ai/workout/generate').send(SPOOFED_BODY);
+
+    const similarity = pool.query.mock.calls.find(([sql]) => String(sql).includes('<=>'));
+    expect(similarity).toBeDefined();
+    expect(similarity[1][2]).toBe(8);
+  });
+
   test('the workout system prompt makes the knowledge-base methodology binding', async () => {
     mockQueries({});
     routedStream.mockReturnValue(streamChunks([JSON.stringify(WORKOUT_PLAN)]));
