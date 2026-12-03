@@ -430,6 +430,12 @@ async function loadAuthoritativeClient(client_id, org, { ragQuery = null, ragRou
   const client = await loadClientRow(client_id, org);
   if (!client) return null;
 
+  // ragQuery may be a string or a function of the loaded client row. The
+  // workout generator uses the function form so the embedding query names the
+  // client's training level and the governing programming rules instead of
+  // one fixed methodology sentence that retrieved administrative prose.
+  const query = typeof ragQuery === 'function' ? ragQuery(client) : ragQuery;
+
   const [sources, ragChunks = [], exercises = []] = await Promise.all([
     loadClientSources(client_id, org, {
       client,
@@ -442,8 +448,8 @@ async function loadAuthoritativeClient(client_id, org, { ragQuery = null, ragRou
       checkins: withTwin,
       landmarks: withTwin,
     }),
-    ...(ragQuery
-      ? [retrieveRagChunks(org, ragQuery, 'ai_client_context_rag_failed', retrievalStats, { route: ragRoute, userId: ragUserId })]
+    ...(typeof query === 'string' && query.trim()
+      ? [retrieveRagChunks(org, query, 'ai_client_context_rag_failed', retrievalStats, { route: ragRoute, userId: ragUserId })]
       : []),
     ...(withExerciseLibrary
       ? [retrieveExerciseLibrary({ organizationId: org }, retrievalStats)]
@@ -1118,7 +1124,20 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
   let ctx;
   try {
     ctx = await loadAuthoritativeClient(client_id, org, {
-      ragQuery: 'MY PT STUDIO workout programming methodology, exercise selection, progressive overload, training technique, and injury modification',
+      // The query names the client's level plus the rules that actually
+      // constrain a programme. The old fixed sentence retrieved administrative
+      // prose and a mislabelled template, not the schedule and intensity
+      // tables the model needed.
+      //
+      // The goal is deliberately absent: it is already in CLIENT FACTS, and
+      // adding it to this embedding pulled the query away from the schedule
+      // documents (measured against the production corpus), which is the
+      // opposite of what a grounded plan needs.
+      ragQuery: (client) => [
+        client.workout_experience_level && `${client.workout_experience_level} training level`,
+        'weekly schedule with resistance days, cardio days and rest day',
+        'reference RM range, rest between sets, exercise sequence, progressive overload',
+      ].filter(Boolean).join(': '),
       ragRoute: 'workout.generate',
       ragUserId: req.user?.id,
       withExerciseLibrary: true,

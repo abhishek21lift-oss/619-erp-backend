@@ -43,4 +43,38 @@ describe('chunkText', () => {
     expect(chunks[0]).toContain('Paragraph one is short.');
     expect(chunks[0]).toContain('Paragraph two is also short.');
   });
+
+  it('starts every overlapped chunk at a word boundary, never mid-word', () => {
+    // Twelve long sentences force the normal overlap path. A raw character
+    // slice of the tail used to leave chunks starting "0_8 word0_9 …".
+    const sentences = Array.from({ length: 12 }, (_, s) => {
+      const tokens = Array.from({ length: 8 }, (_, i) => `word${s}_${i}`);
+      return `${tokens.join(' ')}.`;
+    });
+    const chunks = chunkText(sentences.join(' '), { chunkSize: 120, overlap: 30 });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks.slice(1)) {
+      expect(chunk).toMatch(/^word\d+_\d+/);
+    }
+  });
+
+  it('keeps a section heading with the text it introduces', () => {
+    // Reproduces the production "### 3.4 Super Advanced Template" cut: the
+    // six-day split landed in a chunk that began "Advanced Template", so the
+    // model read a Super Advanced schedule as the Advanced one.
+    const filler = Array.from({ length: 18 }, (_, i) => `fill${i}`).join(' ');
+    const heading = '### 3.4 Super Advanced Template **Objective:** Structure training for appropriately experienced clients using the supplied six-day split. **Trainer instructions:**';
+    const next = "Verify the client's readiness for very heavy loading.";
+    const chunks = chunkText(`${filler}\n\n${heading}\n\n${next}`, {
+      chunkSize: 300, overlap: 60,
+    });
+
+    const scheduleChunks = chunks.filter((c) => c.includes('six-day split'));
+    expect(scheduleChunks.length).toBeGreaterThan(0);
+    for (const chunk of scheduleChunks) {
+      expect(chunk).toContain('Super Advanced');
+    }
+    expect(chunks.some((c) => c.startsWith('Advanced Template'))).toBe(false);
+  });
 });
