@@ -1,9 +1,9 @@
 name: Reindex approved global knowledge documents
 
-# Manual only, branch-dispatchable: runs the real ingestDocument() inside the
-# deployed backend container so re-chunking and re-embedding use the code and
-# model that are actually serving. Needed once after a chunker change; a
-# retrieval fix alone never rewrites existing chunks.
+# Manual only. Runs the real ingestDocument() inside the deployed backend
+# container so re-chunking and re-embedding use the code and model that are
+# actually serving. Needed once after a chunker change; a retrieval fix alone
+# never rewrites existing chunks.
 #
 #   list     read-only: counts and sizes of the approved global documents
 #   reindex  re-extracts, re-chunks and re-embeds every approved global document
@@ -35,47 +35,8 @@ jobs:
           timeout: 60s
           command_timeout: 45m
           script_stop: true
+          # One line on purpose: drone-ssh ships the script line by line and
+          # appends its own exit-code check, so a heredoc on stdin reached
+          # `node -` as program text. `node -e` keeps its program in argv.
           script: |
-            cd /opt/myptstudio
-            docker compose exec -T -e MODE='${{ inputs.mode }}' backend node - <<'NODE'
-            const pool = require('./src/db/pool');
-            const { ingestDocument } = require('./src/lib/ai/knowledgeBase');
-
-            const MODE = process.env.MODE;
-
-            (async () => {
-              const { rows } = await pool.query(
-                `SELECT id, title, chunk_count
-                   FROM ai_documents
-                  WHERE is_global = TRUE AND approval_status = 'approved'
-                  ORDER BY title`
-              );
-              console.log(`mode=${MODE} approved global documents=${rows.length}`);
-              if (!rows.length) throw new Error('no approved global documents found');
-
-              for (const doc of rows) {
-                if (MODE === 'list') {
-                  console.log(`  ${doc.chunk_count} chunks  ${doc.title}`);
-                  continue;
-                }
-                const started = Date.now();
-                await ingestDocument(doc.id);
-                const { rows: [after] } = await pool.query(
-                  'SELECT status, chunk_count, error_message FROM ai_documents WHERE id = $1',
-                  [doc.id]
-                );
-                console.log(
-                  `${after.status}  ${doc.chunk_count} -> ${after.chunk_count} chunks  ` +
-                  `${Date.now() - started}ms  ${doc.title}` +
-                  (after.error_message ? `  ERROR: ${after.error_message}` : '')
-                );
-                if (after.status !== 'ready') process.exitCode = 1;
-              }
-
-              await pool.end();
-            })().catch(async (err) => {
-              console.error('FAILED', err);
-              await pool.end().catch(() => {});
-              process.exit(1);
-            });
-            NODE
+            cd /opt/myptstudio && docker compose exec -T -e MODE='${{ inputs.mode }}' backend node -e 'const pool=require("./src/db/pool");const {ingestDocument}=require("./src/lib/ai/knowledgeBase");(async()=>{const mode=process.env.MODE;const {rows}=await pool.query("SELECT id,title,chunk_count FROM ai_documents WHERE is_global=TRUE AND approval_status=$1 ORDER BY title",["approved"]);console.log("mode="+mode+" approved global documents="+rows.length);if(!rows.length)throw new Error("no approved global documents found");for(const doc of rows){if(mode==="list"){console.log("  "+doc.chunk_count+" chunks  "+doc.title);continue}const started=Date.now();await ingestDocument(doc.id);const {rows:[after]}=await pool.query("SELECT status,chunk_count,error_message FROM ai_documents WHERE id=$1",[doc.id]);console.log(after.status+"  "+doc.chunk_count+" -> "+after.chunk_count+" chunks  "+(Date.now()-started)+"ms  "+doc.title+(after.error_message?"  ERROR: "+after.error_message:""));if(after.status!=="ready")process.exitCode=1}await pool.end()})().catch(async(e)=>{console.error("FAILED",e);await pool.end().catch(()=>{});process.exit(1)});'
