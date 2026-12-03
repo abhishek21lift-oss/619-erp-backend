@@ -54,6 +54,9 @@
 
 const { GOAL_SHAPE, DEFAULT_SHAPE } = require('./goal-shapes');
 const { classifyGoal } = require('./goal-classification');
+const {
+  allowedSplits, inferDayFocus, focusFromLabel, normaliseName,
+} = require('./k11-splits');
 
 /** How bad a violation is, worst first. Only `critical` forces a revision. */
 const SEVERITY = Object.freeze({ CRITICAL: 'critical', MAJOR: 'major', MINOR: 'minor' });
@@ -100,15 +103,6 @@ const SCORE_WEIGHTS = Object.freeze({
   progression: 10,   // the block says what changes and when
   evidence: 10,      // selection is verifiable against the library
 });
-
-/** A name the library and the plan can be compared on. */
-function normaliseName(name) {
-  return String(name ?? '')
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-}
 
 /** A schedule key as a weekday, or null when the save path cannot read it. */
 function weekdayName(key) {
@@ -212,7 +206,7 @@ function owesSetsReps(ex) {
  *        looking the plan's own names up in the library, NOT by reusing the
  *        dozen rows retrieved for the prompt — those cover a fraction of what
  *        a model may name.
- * @param {object=} input.requested  { training_days, duration_weeks }
+ * @param {object=} input.requested  { training_days, duration_weeks, experience_level }
  * @param {Map<string, object>=} input.landmarks
  *        The studio's weekly set ranges, title-cased muscle → { mev_sets, mrv_sets }.
  *        Absent means the studio has set none, and volume is not judged.
@@ -300,6 +294,59 @@ function auditPlan(plan, { screened = new Map(), requested = {}, landmarks = new
       rule: 'frequency_mismatch',
       detail: `${days} training days generated, ${wantDays} requested`,
     });
+  }
+
+  // ── Split: is this the week K11 prints for this level? ───────────────────
+  //
+  // A label that contradicts its own exercises is a fact with or without a
+  // split table, so it is checked first and always. The composition rule needs
+  // a K11 basis for the level and the days the plan actually holds; without one
+  // it says nothing rather than inventing a shape.
+  //
+  // Ordering is not checked. The trainer chooses weekdays, so three lifting
+  // days on Mon/Tue/Wed are the client's schedule, not the plan's error.
+  const focuses = Object.entries(plan?.weekly_schedule || {}).map(([key, session]) => ({
+    day: key,
+    inferred: inferDayFocus(session, screened),
+    label: focusFromLabel(session?.focus || session?.name || session?.title),
+  }));
+
+  for (const f of focuses) {
+    if (f.inferred && f.label && f.inferred !== f.label) {
+      violations.push({
+        severity: SEVERITY.MINOR,
+        rule: 'focus_mismatch',
+        where: f.day,
+        detail: `${f.day} is labelled "${f.label}" but the exercises are a ${f.inferred} session`,
+      });
+    }
+  }
+
+  const level = text(requested.experience_level) || null;
+  const splitPolicy = level ? allowedSplits(level, days) : null;
+  if (splitPolicy) {
+    const unclear = focuses.filter((f) => !f.inferred);
+    for (const f of unclear) {
+      violations.push({
+        severity: SEVERITY.MINOR,
+        rule: 'focus_unclear',
+        where: f.day,
+        detail: `${f.day} cannot be classified as a K11 focus from the exercises the library holds`,
+      });
+    }
+    if (!unclear.length) {
+      const got = focuses.map((f) => f.inferred).sort().join(',');
+      const matches = splitPolicy.allowed.some((seq) => [...seq].sort().join(',') === got);
+      if (!matches) {
+        violations.push({
+          severity: SEVERITY.MAJOR,
+          rule: 'split_mismatch',
+          detail: `week is ${focuses.map((f) => f.inferred).join(', ')}; `
+            + `K11 ${level} at ${days} days expects `
+            + `${splitPolicy.allowed.map((s) => s.join(', ')).join(' or ')}`,
+        });
+      }
+    }
   }
 
   // The count and the weekdays are separate facts. Three sessions on the
@@ -505,6 +552,9 @@ function auditPlan(plan, { screened = new Map(), requested = {}, landmarks = new
     /** Whether a revision is worth spending a second generation on. */
     needs_revision: violations.some((v) => v.severity === SEVERITY.CRITICAL
       || v.rule === 'frequency_mismatch' || v.rule === 'weekday_mismatch'
+      // A wrong split is a structural fact a second pass can fix, like a wrong
+      // day count. The revision prompt already prints every MAJOR detail.
+      || v.rule === 'split_mismatch'
       // An alternative is shown to the client; an excluded one is worth one
       // targeted pass, because the model can simply choose another name.
       || v.rule === 'blocked_alternative_offered')

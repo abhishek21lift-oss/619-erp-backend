@@ -1662,6 +1662,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
     // blocked exercise" for every blocked movement that was not retrieved.
     const requested = {
       training_days: val('training_days'),
+      experience_level: val('experience_level'),
       duration_weeks: p.duration_weeks,
       weekdays: val('preferred_days'),
       session_minutes: val('session_minutes'),

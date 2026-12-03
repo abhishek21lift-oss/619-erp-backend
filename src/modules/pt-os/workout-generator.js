@@ -19,6 +19,9 @@ const {
   getK11IntensityBand, isCardioCalculationMethod, isCardioProgramType, resolveHeartRateInputs,
 } = require('./cardio');
 const { PATTERN_COVERAGE, GOAL_SHAPE, DEFAULT_SHAPE } = require('./goal-shapes');
+const {
+  allowedSplits, FOCUS, FOCUS_PATTERNS, CORE_PATTERNS,
+} = require('./k11-splits');
 
 /** Normalize a muscle/pattern name for comparison. */
 function norm(v) {
@@ -337,6 +340,11 @@ function generateWorkout(input) {
     ? Math.max(20, Math.min(180, Number(options.sessionMinutes)))
     : null;
 
+  // K11's split for this level and session count. `null` at 1 or 7 days (and
+  // for an unknown level) means the old goal-shape week, unchanged.
+  const splitPolicy = allowedSplits(experience, daysPerWeek);
+  const split = splitPolicy ? splitPolicy.allowed[0] : null;
+
   const requestedCardio = options.cardioMinutes != null
     ? options.cardioMinutes
     : baseShape.cardioMinutes;
@@ -395,10 +403,25 @@ function generateWorkout(input) {
   // Day 0 reproduces the old single-session choice exactly (compound first,
   // pool order breaking ties). Later days rotate through the same ranked
   // candidates so a three-day programme is not the same session three times.
-  const pickForDay = (dayIndex) => {
+  // A policy day takes its patterns from the K11 focus instead of the goal
+  // shape, so a push day cannot receive squats.
+  const pickForDay = (dayIndex, focusKey) => {
     const chosen = [];
     const chosenIds = new Set();
-    for (const pattern of shape.patterns) {
+
+    // K11's "abs + cardio" day. Core work keeps the session saveable: the
+    // preview page drops a session whose mainWork is empty.
+    if (focusKey === FOCUS.CARDIO) {
+      return strength
+        .filter((e) => CORE_PATTERNS.includes(e.movementPattern))
+        .sort((a, b) => (norm(a.mechanic) === 'compound' ? 0 : 1)
+          - (norm(b.mechanic) === 'compound' ? 0 : 1))
+        .slice(0, Math.min(2, shape.mainCount));
+    }
+
+    const focusPatterns = focusKey ? FOCUS_PATTERNS[focusKey] : null;
+    const patterns = focusPatterns || shape.patterns;
+    for (const pattern of patterns) {
       if (chosen.length >= shape.mainCount) break;
       const candidates = strength
         .filter((e) => norm(e.movementPattern) === norm(pattern))
@@ -411,9 +434,14 @@ function generateWorkout(input) {
     }
 
     if (chosen.length < shape.mainCount) {
+      // A focused day fills only from its own family and accessories. A
+      // full-body day keeps the old compound-first fill from the whole pool.
+      const allowed = focusPatterns ? new Set([...focusPatterns, 'Isolation'].map(norm)) : null;
       const rest = strength
-        .filter((e) => !chosenIds.has(e.id) && norm(e.mechanic) === 'compound')
-        .concat(strength.filter((e) => !chosenIds.has(e.id) && norm(e.mechanic) !== 'compound'));
+        .filter((e) => !chosenIds.has(e.id))
+        .filter((e) => !allowed || allowed.has(norm(e.movementPattern)))
+        .sort((a, b) => (norm(a.mechanic) === 'compound' ? 0 : 1)
+          - (norm(b.mechanic) === 'compound' ? 0 : 1));
       for (const ex of rest) {
         if (chosen.length >= shape.mainCount) break;
         chosen.push(ex);
@@ -525,15 +553,32 @@ function generateWorkout(input) {
   // one day a week no matter what the client actually trains. The first
   // session is still returned in the old top-level fields, so existing callers
   // keep working; `sessions` is the complete week.
+  const FOCUS_LABELS = {
+    [FOCUS.FULL_BODY]: 'Full body',
+    [FOCUS.UPPER]: 'Upper body',
+    [FOCUS.LOWER]: 'Lower body',
+    [FOCUS.PUSH]: 'Push',
+    [FOCUS.PULL]: 'Pull',
+  };
+  // When the week already has dedicated cardio days, a lifting day does not
+  // also carry the goal shape's conditioning block.
+  const hasCardioDay = !!split?.includes(FOCUS.CARDIO);
+
   const sessions = dayNumbers.map((dayOfWeek, dayIndex) => {
-    const sequenced = sequenceWorkout(pickForDay(dayIndex)).map(prescribe);
+    const focusKey = split ? split[dayIndex] : null;
+    const sessionConditioning = focusKey === FOCUS.CARDIO || !hasCardioDay ? conditioning : null;
+    const sequenced = sequenceWorkout(pickForDay(dayIndex, focusKey)).map(prescribe);
     const warmup = warmupFor(sequenced);
     const estimatedMinutes = warmup.reduce((s, p) => s + p.minutes, 0)
       + sequenced.length * 6
-      + (conditioning ? conditioning.minutes : 0)
+      + (sessionConditioning ? sessionConditioning.minutes : 0)
       + COOLDOWN.reduce((s, p) => s + p.minutes, 0);
-    const focus = [...new Set(sequenced.map((e) => e.movementPattern).filter(Boolean))]
-      .slice(0, 2).join(' + ') || 'Full body';
+    const focus = focusKey
+      ? (focusKey === FOCUS.CARDIO
+        ? (sessionConditioning ? 'Cardio + abs' : 'Core + abs')
+        : FOCUS_LABELS[focusKey])
+      : [...new Set(sequenced.map((e) => e.movementPattern).filter(Boolean))]
+        .slice(0, 2).join(' + ') || 'Full body';
     return {
       day_of_week: dayOfWeek,
       day_name: WEEKDAY_NAMES[dayOfWeek - 1],
@@ -541,13 +586,13 @@ function generateWorkout(input) {
       focus,
       warmup,
       mainWork: sequenced,
-      conditioning,
+      conditioning: sessionConditioning,
       cooldown: COOLDOWN.map((p) => ({ ...p })),
       estimated_minutes: estimatedMinutes,
       totals: {
         exercises: sequenced.length,
         strengthMinutes: sequenced.length * 6,
-        cardioMinutes: conditioning ? conditioning.minutes : 0,
+        cardioMinutes: sessionConditioning ? sessionConditioning.minutes : 0,
         warmupMinutes: warmup.reduce((s, p) => s + p.minutes, 0),
         cooldownMinutes: COOLDOWN.reduce((s, p) => s + p.minutes, 0),
       },
