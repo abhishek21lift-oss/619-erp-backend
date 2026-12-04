@@ -261,6 +261,13 @@ describe('buildClient360 aggregation', () => {
     // node-postgres parses DATE into a Date; String() on it is "Sun Dec 07",
     // which the client read as the year 2001. Attendance windows broke too.
     const out = buildFixture({
+      sources: sourcesFixture({
+        sessions: [
+          { status: 'completed', session_date: new Date(2026, 11, 5) },
+          { status: 'completed', session_date: new Date(2026, 11, 5) },
+          { status: 'abandoned', session_date: new Date(2026, 11, 5) },
+        ],
+      }),
       diet: { ...dietFixture(), start_date: new Date(2026, 11, 7) },
       attendance: attendanceFixture().map((a) => ({ ...a, date: new Date(`${a.date}T00:00:00`) })),
     });
@@ -268,6 +275,12 @@ describe('buildClient360 aggregation', () => {
     expect(out.timeline.find((e) => e.kind === 'nutrition').at).toBe('2026-12-07');
     expect(out.attendance.last_30d).toBe(2);
     expect(out.attendance.last_90d).toBe(3);
+    // A discarded workout is not still "in progress".
+    expect(out.timeline.filter((e) => e.kind === 'workout').map((e) => e.title))
+      .toEqual(['Workout completed', 'Workout completed', 'Workout abandoned']);
+    // Two sessions on the same day must not share a React key.
+    const ids = out.timeline.map((e) => e.id);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 });
 
