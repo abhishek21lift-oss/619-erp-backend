@@ -256,6 +256,19 @@ describe('buildClient360 aggregation', () => {
     expect(out.timeline.some((e) => e.kind === 'payment')).toBe(true);
     expect(out.timeline.some((e) => e.kind === 'nutrition')).toBe(true);
   });
+
+  it('formats DATE columns that arrive as local-midnight Date objects', () => {
+    // node-postgres parses DATE into a Date; String() on it is "Sun Dec 07",
+    // which the client read as the year 2001. Attendance windows broke too.
+    const out = buildFixture({
+      diet: { ...dietFixture(), start_date: new Date(2026, 11, 7) },
+      attendance: attendanceFixture().map((a) => ({ ...a, date: new Date(`${a.date}T00:00:00`) })),
+    });
+
+    expect(out.timeline.find((e) => e.kind === 'nutrition').at).toBe('2026-12-07');
+    expect(out.attendance.last_30d).toBe(2);
+    expect(out.attendance.last_90d).toBe(3);
+  });
 });
 
 describe('buildClient360 missing data', () => {
