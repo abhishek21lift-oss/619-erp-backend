@@ -59,6 +59,13 @@ function daysBetween(from, to) {
 
 const pct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : null);
 
+/** How a workout status reads in the client's activity timeline. */
+const SESSION_TITLE = {
+  completed: 'Workout completed',
+  abandoned: 'Workout abandoned',
+  voided: 'Workout voided',
+};
+
 /**
  * Assemble the dashboard from rows the caller already fetched.
  *
@@ -113,12 +120,14 @@ function buildClient360({
       detail: a.method ? String(a.method) : null,
     });
   }
-  for (const s of sessions) {
+  for (const [i, s] of sessions.entries()) {
     timeline.push({
-      id: `workout-${s.session_date}-${s.status}`,
+      // Two sessions can land on the same day; the index keeps the React key
+      // unique without another query column.
+      id: `workout-${ymd(s.session_date)}-${s.status}-${i}`,
       kind: 'workout',
       at: ymd(s.session_date),
-      title: s.status === 'completed' ? 'Workout completed' : 'Workout in progress',
+      title: SESSION_TITLE[s.status] ?? 'Workout in progress',
       detail: null,
     });
   }
