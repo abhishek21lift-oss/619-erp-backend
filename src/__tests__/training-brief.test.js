@@ -313,6 +313,21 @@ describe('training experience has one owner', () => {
   });
 });
 
+describe('lifestyle mental-health facts', () => {
+  it('carries the mental-health and stress-management answers', () => {
+    const brief = buildBrief({
+      client: CLIENT,
+      lifestyle: {
+        assessment_date: '2026-07-01',
+        mental_health_perception: 7,
+        stress_management_techniques: ['exercise', 'therapy'],
+      },
+    });
+    expect(brief.sections.lifestyle.mental_health_perception).toBe(7);
+    expect(brief.sections.lifestyle.stress_management_techniques).toEqual(['exercise', 'therapy']);
+  });
+});
+
 describe('ageFrom', () => {
   it('is null rather than NaN for a missing or unusable dob', () => {
     expect(ageFrom(null)).toBeNull();

@@ -392,6 +392,9 @@ function buildBrief({
     sleep_hours: num(lifestyle.sleep_duration_hours),
     sleep_quality: lifestyle.sleep_quality ?? null,
     stress_level: lifestyle.stress_level ?? null,
+    mental_health_perception: num(lifestyle.mental_health_perception),
+    stress_management_techniques: Array.isArray(lifestyle.stress_management_techniques)
+      ? lifestyle.stress_management_techniques.filter((v) => typeof v === 'string') : [],
     occupation_type: lifestyle.occupation_type ?? null,
     activity_level: lifestyle.activity_level ?? null,
     daily_steps: lifestyle.daily_steps_bracket ?? null,
