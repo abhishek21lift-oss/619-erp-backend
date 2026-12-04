@@ -27,17 +27,37 @@ const num = (value) => {
   return Number.isFinite(n) ? n : null;
 };
 
+/**
+ * YYYY-MM-DD for a DATE column.
+ *
+ * node-postgres parses DATE into a JS Date at local midnight, so String()
+ * gave "Sun Dec 07" and the client timeline read that as the year 2001.
+ * Local getters, not toISOString(): local midnight is the previous day in UTC
+ * east of Greenwich.
+ */
+function ymd(value) {
+  if (!value) return null;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    const m = String(value.getMonth() + 1).padStart(2, '0');
+    const d = String(value.getDate()).padStart(2, '0');
+    return `${value.getFullYear()}-${m}-${d}`;
+  }
+  return String(value).slice(0, 10);
+}
+
 /** Whole days from a YYYY-MM-DD to another; null when either is undatable. */
 function daysBetween(from, to) {
-  if (!from || !to) return null;
-  const a = new Date(`${String(from).slice(0, 10)}T00:00:00Z`);
-  const b = new Date(`${String(to).slice(0, 10)}T00:00:00Z`);
-  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return null;
-  return Math.round((b - a) / 86400000);
+  const a = ymd(from);
+  const b = ymd(to);
+  if (!a || !b) return null;
+  const start = new Date(`${a}T00:00:00Z`);
+  const end = new Date(`${b}T00:00:00Z`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+  return Math.round((end - start) / 86400000);
 }
 
 const pct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : null);
-const ymd = (value) => (value ? String(value).slice(0, 10) : null);
 
 /**
  * Assemble the dashboard from rows the caller already fetched.
