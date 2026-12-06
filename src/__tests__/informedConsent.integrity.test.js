@@ -36,7 +36,7 @@ jest.mock('../db/pool', () => ({
     if (/^INSERT INTO pt_informed_consents/.test(text)) return { rows: [{ id: 'ic-new', status: 'draft' }] };
     if (/^UPDATE pt_informed_consents SET \w+_signature = \$2/.test(text)) return { rows: mockSigned ? [mockSigned] : [] };
     if (/^UPDATE pt_informed_consents SET status = 'completed'/.test(text)) return { rows: mockCompleted ? [mockCompleted] : [] };
-    if (/^UPDATE pt_informed_consents SET pdf_url = \$1/.test(text)) return { rows: mockCompleted ? [{ ...mockCompleted, pdf_url: 'https://example.test/ic.pdf' }] : [] };
+    if (/^UPDATE pt_informed_consents SET pdf_url = \$1/.test(text)) return { rows: mockCompleted ? [{ ...mockCompleted, pdf_url: params[0] }] : [] };
     return { rows: [] };
   }),
   connect: jest.fn(async () => mockTx),
@@ -98,6 +98,30 @@ describe('PATCH after a signature', () => {
     mockExisting = { ...signedDraft(), client_signature: null };
     await request(app()).patch('/api/pt-os/informed-consent/ic-1').send({ medical_condition: 'Asthma' });
     expect(updateSql().sql).not.toMatch(/signature = NULL/);
+  });
+});
+
+describe('GET /informed-consent/:id — missing PDF retry', () => {
+  test('regenerates and stores a completed record\'s missing PDF on view', async () => {
+    mockExisting = { ...signedDraft(), status: 'completed', pdf_url: null };
+    mockCompleted = mockExisting;
+    generateInformedConsentPdf.mockResolvedValue('/uploads/informed-consent/pdf/ic-1.pdf');
+
+    const res = await request(app()).get('/api/pt-os/informed-consent/ic-1');
+
+    expect(res.status).toBe(200);
+    expect(generateInformedConsentPdf).toHaveBeenCalled();
+    expect(res.body.data.pdf_url).toBe('/uploads/informed-consent/pdf/ic-1.pdf');
+  });
+
+  test('a failed regeneration still returns the record', async () => {
+    mockExisting = { ...signedDraft(), status: 'completed', pdf_url: null };
+    generateInformedConsentPdf.mockRejectedValue(new Error('corrupt signature'));
+
+    const res = await request(app()).get('/api/pt-os/informed-consent/ic-1');
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.pdf_url).toBeNull();
   });
 });
 

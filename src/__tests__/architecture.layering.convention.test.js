@@ -116,7 +116,7 @@ const BUDGETS = {
   'routes/auth-webauthn.js': 26,
   'routes/auth.js': 24,
   'routes/upi-payments.js': 21,
-  'modules/pt-os/informed-consent.routes.js': 17,
+  'modules/pt-os/informed-consent.routes.js': 16,
   'routes/attendance.js': 18,
   'routes/settings.js': 18,
   'routes/subscription.js': 18,
@@ -227,8 +227,9 @@ describe('the migration has a number attached to it', () => {
     // profile.js's uniqueness check to lib/emailChange.js. 660 → 659 when consent completion moved to
     // informed-consent.repository (screening audit 2026-10-08); 659 → 653 once the gym-ERP routes
     // (plans.js, classes.js) were removed; 653 → 660 for the device biometric routes (auth-device.js,
-    // 7 literals), 660 → 661 for the last_used_at stamp on device sign-in. Lower it with each extraction —
-    // the number only means something if it tracks reality.
-    expect(ceiling).toBe(661);
+    // 7 literals), 660 → 661 for the last_used_at stamp on device sign-in. 661 → 660 when the
+    // consent PDF write moved to informed-consent.repository (onboarding audit). Lower it with each
+    // extraction — the number only means something if it tracks reality.
+    expect(ceiling).toBe(660);
   });
 });

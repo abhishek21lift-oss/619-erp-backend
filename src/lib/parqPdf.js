@@ -72,9 +72,9 @@ async function generateConsentPdf(formData) {
   doc.moveDown();
   if (doc.y > doc.page.height - 220) doc.addPage();
   drawSectionHeading(doc, 'Signatures');
-  embedSignature(doc, `Client Signature (signed ${fmtDate(consent.client_signed_at)}):`, consent.client_signature);
+  await embedSignature(doc, `Client Signature (signed ${fmtDate(consent.client_signed_at)}):`, consent.client_signature);
   if (consent.trainer_signature) {
-    embedSignature(doc, `Trainer Signature (signed ${fmtDate(consent.trainer_signed_at)}):`, consent.trainer_signature);
+    await embedSignature(doc, `Trainer Signature (signed ${fmtDate(consent.trainer_signed_at)}):`, consent.trainer_signature);
   }
 
   drawSectionHeading(doc, 'Record Metadata');

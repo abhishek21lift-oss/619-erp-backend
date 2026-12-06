@@ -1667,7 +1667,7 @@ function eligibilityError(blocked) {
 /** The client statuses this app reads. 'inactive' is what deletion writes. */
 const CLIENT_STATUSES = ['pending', 'active', 'frozen', 'expired', 'inactive'];
 /** Fields that define a client's current term. */
-const TERM_FIELDS = ['pt_start_date', 'pt_end_date', 'duration_months', 'package_type', 'base_amount', 'discount', 'monthly_pt_amount'];
+const TERM_FIELDS = ['pt_start_date', 'pt_end_date', 'duration_months', 'package_type', 'base_amount', 'discount', 'monthly_pt_amount', 'final_amount', 'paid_amount'];
 const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
