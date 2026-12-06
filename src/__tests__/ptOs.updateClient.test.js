@@ -177,6 +177,16 @@ describe('the term snapshot follows a term edit', () => {
     // Renewal rows are immutable history; only the enrollment row is current.
     expect(snapshot.sql).toMatch(/source = 'enrollment'/);
   });
+
+  test('a sparse money-only edit still updates the enrollment snapshot', async () => {
+    mockExistingRow = { final_amount: '1000', paid_amount: '0' };
+    const res = await request(app())
+      .patch('/api/pt-os/clients/c1')
+      .send({ final_amount: 1200, paid_amount: 200 });
+
+    expect(res.status).toBe(200);
+    expect(queries.some((q) => /^UPDATE pt_client_subscriptions/i.test(q.sql))).toBe(true);
+  });
 });
 
 describe('the validation that still has to hold', () => {
