@@ -19,7 +19,7 @@ const { logActivity } = require('../../lib/activityLog');
 const { generateInformedConsentPdf } = require('../../lib/informedConsentPdf');
 const { saveFile } = require('../../lib/fileStorage');
 const { tenantScope, orgIdOf } = require('../../lib/tenant-db');
-const { consentVersions, completeConsent } = require('./informed-consent.repository');
+const { consentVersions, completeConsent, saveConsentPdf } = require('./informed-consent.repository');
 const { invalidFileType } = require('../../middleware/errorHandler');
 const { signatureDataUrl, describeAgent } = require('../../lib/signing');
 const { maybeActivateClient } = require('../../lib/screeningGate');
@@ -199,10 +199,7 @@ router.get('/informed-consent/:id', auth, wrap(async (req, res) => {
   if (record.status === 'completed' && !record.pdf_url) {
     try {
       const pdfUrl = await generateInformedConsentPdf(record, req.user?.organization_name);
-      const { rows: withPdf } = await pool.query(
-        'UPDATE pt_informed_consents SET pdf_url = $1 WHERE id = $2 RETURNING *', [pdfUrl, record.id]
-      );
-      record = withPdf[0];
+      record = await saveConsentPdf(record.id, pdfUrl);
     } catch (err) {
       logger.error({ err: err.message, id: record.id }, 'informed consent PDF regeneration failed');
     }
@@ -487,10 +484,7 @@ router.post('/informed-consent/:id/sign', auth, requireTrainer, validate(signSch
     // already durably stored and the PDF can be regenerated later.
     try {
       const pdfUrl = await generateInformedConsentPdf(record, req.user?.organization_name);
-      const { rows: withPdf } = await pool.query(
-        'UPDATE pt_informed_consents SET pdf_url = $1 WHERE id = $2 RETURNING *', [pdfUrl, id]
-      );
-      record = withPdf[0];
+      record = await saveConsentPdf(id, pdfUrl);
     } catch (err) {
       logger.error({ err: err.message, id }, 'informed consent PDF generation failed');
     }

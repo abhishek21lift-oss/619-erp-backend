@@ -42,4 +42,17 @@ async function completeConsent(id, { ip, device, browser }) {
   return { completed: false, record: current };
 }
 
-module.exports = { consentVersions, completeConsent };
+/**
+ * Store a generated consent PDF and return the updated record.
+ *
+ * @returns {Promise<object|undefined>}
+ */
+async function saveConsentPdf(id, pdfUrl) {
+  const { rows: [record] } = await pool.query(
+    'UPDATE pt_informed_consents SET pdf_url = $1 WHERE id = $2 RETURNING *',
+    [pdfUrl, id]
+  );
+  return record;
+}
+
+module.exports = { consentVersions, completeConsent, saveConsentPdf };
