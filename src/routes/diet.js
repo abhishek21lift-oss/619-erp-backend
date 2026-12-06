@@ -15,12 +15,119 @@ const {
 } = require('../modules/nutrition/diet-generation.repo');
 const { resolveDietPlanningFacts } = require('../modules/nutrition/diet-facts');
 const { validatePlan, targetsStale } = require('../modules/nutrition/diet-validation');
-const { loadFoodReference } = require('../modules/nutrition/food-reference');
+const { loadFoodReference, normaliseFoodName } = require('../modules/nutrition/food-reference');
+const { scaleFoodLine, SERVING_UNITS } = require('../modules/nutrition/food-line');
 const { loadClientSources } = require('../modules/pt-os/authoritative-client');
 const { classifyGoal } = require('../modules/pt-os/goal-classification');
 const {
   createTemplate, upsertTracker, updateAssignmentStatus, DietInputError,
 } = require('../modules/nutrition/diet.repository');
+
+// ─── FOODS ───────────────────────────────────────────────────
+//
+// The reference catalog the AI generator already plans against: curated
+// Indian staples, the imported IFCT/INDB sets, and this studio's own foods.
+// The trainer picker reads it to turn "2 roti" into macros instead of
+// guessing them; the member never needs it.
+
+// GET /api/diet/foods?search=paneer
+router.get('/foods', auth, requireTrainer, async (req, res, next) => {
+  try {
+    const search = String(req.query.search ?? '').trim();
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    const params = [orgIdOf(req)];
+    const conds = [
+      'f.is_active = TRUE',
+      '(f.organization_id IS NULL OR f.organization_id = $1)',
+    ];
+
+    if (search) {
+      params.push(`%${search}%`);
+      conds.push(`(f.name ILIKE $${params.length}
+        OR EXISTS (SELECT 1 FROM unnest(f.aliases) a WHERE a ILIKE $${params.length}))`);
+    }
+    params.push(limit);
+
+    const { rows } = await pool.query(
+      `SELECT f.id, f.organization_id, f.name, f.category, f.source, f.serving_unit,
+              f.serving_grams::float AS serving_grams,
+              f.calories::float AS calories,
+              f.protein_g::float AS protein_g,
+              f.carbs_g::float AS carbs_g,
+              f.fats_g::float AS fats_g,
+              f.fiber_g::float AS fiber_g
+         FROM foods f
+        WHERE ${conds.join(' AND ')}
+        ORDER BY (f.organization_id = $1) DESC NULLS LAST,
+                 (f.source = 'curated') DESC, f.name
+        LIMIT $${params.length}`,
+      params,
+    );
+    res.json(rows);
+  } catch (err) {
+    if (err.message?.includes('does not exist')) return res.json([]);
+    next(err);
+  }
+});
+
+// POST /api/diet/foods — a food this studio owns (brand, local dish).
+router.post('/foods', auth, requireTrainer, async (req, res, next) => {
+  try {
+    const d = req.body ?? {};
+    const name = String(d.name ?? '').trim();
+    if (!name || name.length > 120) {
+      return res.status(400).json({ error: 'Food name is required (120 characters max)' });
+    }
+
+    const unit = String(d.serving_unit ?? '').trim().toLowerCase();
+    if (!SERVING_UNITS.includes(unit)) {
+      return res.status(400).json({ error: `serving_unit must be one of: ${SERVING_UNITS.join(', ')}` });
+    }
+
+    const grams = parseStrict(d.serving_grams);
+    if (!grams.ok || grams.value <= 0 || grams.value > 5000) {
+      return res.status(400).json({ error: 'serving_grams must be a number between 0 and 5000' });
+    }
+    const cal = parseStrict(d.calories);
+    if (!cal.ok || cal.value < 0 || cal.value > 5000) {
+      return res.status(400).json({ error: 'calories must be a number between 0 and 5000' });
+    }
+
+    const macros = {};
+    for (const field of ['protein_g', 'carbs_g', 'fats_g', 'fiber_g']) {
+      const parsed = parseStrict(d[field]);
+      if (!parsed.ok) {
+        if (parsed.reason === 'absent') { macros[field] = null; continue; }
+        return res.status(400).json({ error: `${field} must be a number` });
+      }
+      if (parsed.value < 0 || parsed.value > 1000) {
+        return res.status(400).json({ error: `${field} must be between 0 and 1000` });
+      }
+      macros[field] = parsed.value;
+    }
+
+    const category = String(d.category ?? '').trim().slice(0, 40) || null;
+    const { rows } = await pool.query(
+      `INSERT INTO foods (id, organization_id, name, normalized_name, category,
+         serving_unit, serving_grams, calories, protein_g, carbs_g, fats_g, fiber_g,
+         source, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'studio',$13)
+       RETURNING id, organization_id, name, category, source, serving_unit,
+         serving_grams::float AS serving_grams, calories::float AS calories,
+         protein_g::float AS protein_g, carbs_g::float AS carbs_g,
+         fats_g::float AS fats_g, fiber_g::float AS fiber_g`,
+      [randomUUID(), orgIdOf(req), name, normaliseFoodName(name), category,
+        unit, grams.value, cal.value, macros.protein_g, macros.carbs_g,
+        macros.fats_g, macros.fiber_g, req.user.id],
+    );
+    res.status(201).json({ message: 'Food added to the library', food: rows[0] });
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'A food with this name already exists.' });
+    }
+    next(err);
+  }
+});
 
 // ─── MEALS ───────────────────────────────────────────────────
 
@@ -108,15 +215,91 @@ router.post('/meals', auth, requireTrainer, async (req, res, next) => {
       return res.status(400).json({ error: 'calories must be a whole number of 0 or more' });
     }
 
-    const { rows } = await pool.query(`
-      INSERT INTO meals (id, name, description, meal_type, calories,
-        protein_g, carbs_g, fats_g, serving_size, created_by, organization_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [randomUUID(), d.name.trim(), d.description || null, d.meal_type || 'breakfast',
-       cal.value, macros.protein_g, macros.carbs_g, macros.fats_g,
-       d.serving_size || null, req.user.id, orgIdOf(req)]
-    );
-    res.status(201).json({ message: 'Meal created', meal: rows[0] });
+    // Food lines: the picker sends food_id + quantity, and the server derives
+    // the macros from the reference row. A client-computed number is never
+    // trusted, so a saved line always agrees with the food it names.
+    const requestedFoods = Array.isArray(d.foods) ? d.foods : [];
+    if (requestedFoods.length > 30) {
+      return res.status(400).json({ error: 'A meal can hold at most 30 foods' });
+    }
+    const foodLines = [];
+    if (requestedFoods.length) {
+      const ids = [...new Set(requestedFoods.map((f) => String(f?.food_id ?? '')))];
+      if (ids.some((id) => !id)) {
+        return res.status(400).json({ error: 'Every food line needs a food_id' });
+      }
+      const { rows: foods } = await pool.query(
+        `SELECT id, name, serving_unit,
+                serving_grams::float AS serving_grams, calories::float AS calories,
+                protein_g::float AS protein_g, carbs_g::float AS carbs_g,
+                fats_g::float AS fats_g, fiber_g::float AS fiber_g
+           FROM foods
+          WHERE id = ANY($1::text[]) AND is_active = TRUE
+            AND (organization_id IS NULL OR organization_id = $2)`,
+        [ids, orgIdOf(req)],
+      );
+      const byId = new Map(foods.map((food) => [food.id, food]));
+
+      for (const [i, f] of requestedFoods.entries()) {
+        const food = byId.get(String(f?.food_id));
+        if (!food) {
+          return res.status(400).json({ error: `Unknown food: ${String(f?.food_id ?? '')}` });
+        }
+        const line = scaleFoodLine(food, f.quantity);
+        if (!line) {
+          return res.status(400).json({ error: `Quantity must be a positive number for ${food.name}` });
+        }
+        foodLines.push({ ...line, food_id: food.id, name: food.name, sort_order: i });
+      }
+    }
+
+    const mealId = randomUUID();
+    let meal;
+
+    if (!foodLines.length) {
+      const { rows } = await pool.query(`
+        INSERT INTO meals (id, name, description, meal_type, calories,
+          protein_g, carbs_g, fats_g, serving_size, created_by, organization_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+        [mealId, d.name.trim(), d.description || null, d.meal_type || 'breakfast',
+         cal.value, macros.protein_g, macros.carbs_g, macros.fats_g,
+         d.serving_size || null, req.user.id, orgIdOf(req)]
+      );
+      meal = rows[0];
+    } else {
+      const db = await pool.connect();
+      try {
+        await db.query('BEGIN');
+        const { rows } = await db.query(`
+          INSERT INTO meals (id, name, description, meal_type, calories,
+            protein_g, carbs_g, fats_g, serving_size, created_by, organization_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+          [mealId, d.name.trim(), d.description || null, d.meal_type || 'breakfast',
+           cal.value, macros.protein_g, macros.carbs_g, macros.fats_g,
+           d.serving_size || null, req.user.id, orgIdOf(req)]
+        );
+        meal = rows[0];
+
+        for (const line of foodLines) {
+          await db.query(
+            `INSERT INTO diet_meal_foods (id, meal_id, food_id, name, quantity, unit, grams,
+               calories, protein_g, carbs_g, fats_g, fiber_g, nutrition_source, sort_order)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'reference',$13)`,
+            [randomUUID(), mealId, line.food_id, line.name, line.quantity, line.unit,
+              line.grams, line.calories, line.protein_g, line.carbs_g, line.fats_g,
+              line.fiber_g, line.sort_order],
+          );
+        }
+        await db.query('COMMIT');
+      } catch (err) {
+        await db.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        db.release();
+      }
+    }
+
+    res.status(201).json({ message: 'Meal created', meal });
   } catch (err) {
     next(err);
   }
