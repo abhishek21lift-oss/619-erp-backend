@@ -89,16 +89,16 @@ async function generateInformedConsentPdf(record, studioName = 'MY PT STUDIO') {
       .text('I have read and understood the above consent and agree to participate in the exercise programme.');
     doc.moveDown(0.5);
     drawLabelValue(doc, 'Date:', fmtDate(record.exercise_consent_date));
-    embedSignature(doc, `Client signature (signed ${fmtDate(record.exercise_consent_signed_at)}):`, record.exercise_consent_signature);
+    await embedSignature(doc, `Client signature (signed ${fmtDate(record.exercise_consent_signed_at)}):`, record.exercise_consent_signature);
   }
 
   doc.moveDown();
   if (doc.y > doc.page.height - 220) doc.addPage();
   drawSectionHeading(doc, 'Signatures');
-  embedSignature(doc, `Client Signature (signed ${fmtDate(record.client_signed_at)}):`, record.client_signature);
-  embedSignature(doc, `Trainer Signature (signed ${fmtDate(record.trainer_signed_at)}):`, record.trainer_signature);
+  await embedSignature(doc, `Client Signature (signed ${fmtDate(record.client_signed_at)}):`, record.client_signature);
+  await embedSignature(doc, `Trainer Signature (signed ${fmtDate(record.trainer_signed_at)}):`, record.trainer_signature);
   if (record.witness_signature) {
-    embedSignature(doc, `Witness Signature — ${record.witness_name || '—'} (signed ${fmtDate(record.witness_signed_at)}):`, record.witness_signature);
+    await embedSignature(doc, `Witness Signature — ${record.witness_name || '—'} (signed ${fmtDate(record.witness_signed_at)}):`, record.witness_signature);
   }
 
   drawSectionHeading(doc, 'Record Metadata');

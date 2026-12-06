@@ -190,7 +190,25 @@ router.get('/informed-consent/:id', auth, wrap(async (req, res) => {
     [req.params.id, scope.orgId]
   );
   if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
-  res.json({ data: rows[0] });
+  let record = rows[0];
+
+  // A completed consent normally gets its PDF at signing. If that step failed,
+  // pdf_url stayed NULL and the summary's Download PDF was disabled forever,
+  // with no way to retry. Regenerate on the next detail view; a failure is
+  // logged and still returns the record, so a broken PDF cannot block it.
+  if (record.status === 'completed' && !record.pdf_url) {
+    try {
+      const pdfUrl = await generateInformedConsentPdf(record, req.user?.organization_name);
+      const { rows: withPdf } = await pool.query(
+        'UPDATE pt_informed_consents SET pdf_url = $1 WHERE id = $2 RETURNING *', [pdfUrl, record.id]
+      );
+      record = withPdf[0];
+    } catch (err) {
+      logger.error({ err: err.message, id: record.id }, 'informed consent PDF regeneration failed');
+    }
+  }
+
+  res.json({ data: record });
 }));
 
 // GET /informed-consent/:id/activity — reuses the generic activity_log

@@ -97,7 +97,7 @@ async function buildEnrollmentPdf(c, studioName = 'MY PT STUDIO') {
     doc.moveDown(0.5);
   }
   drawLabelValue(doc, 'Accepted:', c.agreement_accepted_at ? fmtDate(c.agreement_accepted_at) : 'Not accepted');
-  embedSignature(doc, 'Client Signature:', c.agreement_signature);
+  await embedSignature(doc, 'Client Signature:', c.agreement_signature);
 
   doc.fontSize(8).fillColor('#6B7280').font('Helvetica');
   doc.text(`Generated: ${new Date().toISOString()}`);
