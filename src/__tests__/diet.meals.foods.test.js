@@ -15,7 +15,7 @@ const mockClient = {
     const flat = String(sql).replace(/\s+/g, ' ').trim();
     mockQueries.push({ sql: flat, params: params || [] });
     if (/^INSERT INTO meals\b/i.test(flat)) {
-      return { rows: [{ id: 'meal-1', name: 'Paneer meal' }], rowCount: 1 };
+      return { rows: [{ id: params?.[0] ?? 'meal-1', name: 'Paneer meal' }], rowCount: 1 };
     }
     return { rows: [], rowCount: 1 };
   }),

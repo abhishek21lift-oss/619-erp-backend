@@ -15,12 +15,13 @@ const {
 } = require('../modules/nutrition/diet-generation.repo');
 const { resolveDietPlanningFacts } = require('../modules/nutrition/diet-facts');
 const { validatePlan, targetsStale } = require('../modules/nutrition/diet-validation');
-const { loadFoodReference, normaliseFoodName } = require('../modules/nutrition/food-reference');
+const { loadFoodReference } = require('../modules/nutrition/food-reference');
 const { scaleFoodLine, SERVING_UNITS } = require('../modules/nutrition/food-line');
+const { listFoods, createFood, loadFoodsForMeal } = require('../modules/nutrition/food.repository');
 const { loadClientSources } = require('../modules/pt-os/authoritative-client');
 const { classifyGoal } = require('../modules/pt-os/goal-classification');
 const {
-  createTemplate, upsertTracker, updateAssignmentStatus, DietInputError,
+  createTemplate, upsertTracker, updateAssignmentStatus, createMeal, DietInputError,
 } = require('../modules/nutrition/diet.repository');
 
 // ─── FOODS ───────────────────────────────────────────────────
@@ -35,35 +36,7 @@ router.get('/foods', auth, requireTrainer, async (req, res, next) => {
   try {
     const search = String(req.query.search ?? '').trim();
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
-    const params = [orgIdOf(req)];
-    const conds = [
-      'f.is_active = TRUE',
-      '(f.organization_id IS NULL OR f.organization_id = $1)',
-    ];
-
-    if (search) {
-      params.push(`%${search}%`);
-      conds.push(`(f.name ILIKE $${params.length}
-        OR EXISTS (SELECT 1 FROM unnest(f.aliases) a WHERE a ILIKE $${params.length}))`);
-    }
-    params.push(limit);
-
-    const { rows } = await pool.query(
-      `SELECT f.id, f.organization_id, f.name, f.category, f.source, f.serving_unit,
-              f.serving_grams::float AS serving_grams,
-              f.calories::float AS calories,
-              f.protein_g::float AS protein_g,
-              f.carbs_g::float AS carbs_g,
-              f.fats_g::float AS fats_g,
-              f.fiber_g::float AS fiber_g
-         FROM foods f
-        WHERE ${conds.join(' AND ')}
-        ORDER BY (f.organization_id = $1) DESC NULLS LAST,
-                 (f.source = 'curated') DESC, f.name
-        LIMIT $${params.length}`,
-      params,
-    );
-    res.json(rows);
+    res.json(await listFoods(orgIdOf(req), { search, limit }));
   } catch (err) {
     if (err.message?.includes('does not exist')) return res.json([]);
     next(err);
@@ -107,20 +80,17 @@ router.post('/foods', auth, requireTrainer, async (req, res, next) => {
     }
 
     const category = String(d.category ?? '').trim().slice(0, 40) || null;
-    const { rows } = await pool.query(
-      `INSERT INTO foods (id, organization_id, name, normalized_name, category,
-         serving_unit, serving_grams, calories, protein_g, carbs_g, fats_g, fiber_g,
-         source, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'studio',$13)
-       RETURNING id, organization_id, name, category, source, serving_unit,
-         serving_grams::float AS serving_grams, calories::float AS calories,
-         protein_g::float AS protein_g, carbs_g::float AS carbs_g,
-         fats_g::float AS fats_g, fiber_g::float AS fiber_g`,
-      [randomUUID(), orgIdOf(req), name, normaliseFoodName(name), category,
-        unit, grams.value, cal.value, macros.protein_g, macros.carbs_g,
-        macros.fats_g, macros.fiber_g, req.user.id],
-    );
-    res.status(201).json({ message: 'Food added to the library', food: rows[0] });
+    const food = await createFood({
+      orgId: orgIdOf(req),
+      userId: req.user.id,
+      name,
+      category,
+      servingUnit: unit,
+      servingGrams: grams.value,
+      calories: cal.value,
+      macros,
+    });
+    res.status(201).json({ message: 'Food added to the library', food });
   } catch (err) {
     if (err.code === '23505') {
       return res.status(409).json({ error: 'A food with this name already exists.' });
@@ -228,16 +198,7 @@ router.post('/meals', auth, requireTrainer, async (req, res, next) => {
       if (ids.some((id) => !id)) {
         return res.status(400).json({ error: 'Every food line needs a food_id' });
       }
-      const { rows: foods } = await pool.query(
-        `SELECT id, name, serving_unit,
-                serving_grams::float AS serving_grams, calories::float AS calories,
-                protein_g::float AS protein_g, carbs_g::float AS carbs_g,
-                fats_g::float AS fats_g, fiber_g::float AS fiber_g
-           FROM foods
-          WHERE id = ANY($1::text[]) AND is_active = TRUE
-            AND (organization_id IS NULL OR organization_id = $2)`,
-        [ids, orgIdOf(req)],
-      );
+      const foods = await loadFoodsForMeal(orgIdOf(req), ids);
       const byId = new Map(foods.map((food) => [food.id, food]));
 
       for (const [i, f] of requestedFoods.entries()) {
@@ -253,51 +214,21 @@ router.post('/meals', auth, requireTrainer, async (req, res, next) => {
       }
     }
 
-    const mealId = randomUUID();
-    let meal;
-
-    if (!foodLines.length) {
-      const { rows } = await pool.query(`
-        INSERT INTO meals (id, name, description, meal_type, calories,
-          protein_g, carbs_g, fats_g, serving_size, created_by, organization_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-        [mealId, d.name.trim(), d.description || null, d.meal_type || 'breakfast',
-         cal.value, macros.protein_g, macros.carbs_g, macros.fats_g,
-         d.serving_size || null, req.user.id, orgIdOf(req)]
-      );
-      meal = rows[0];
-    } else {
-      const db = await pool.connect();
-      try {
-        await db.query('BEGIN');
-        const { rows } = await db.query(`
-          INSERT INTO meals (id, name, description, meal_type, calories,
-            protein_g, carbs_g, fats_g, serving_size, created_by, organization_id)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-          [mealId, d.name.trim(), d.description || null, d.meal_type || 'breakfast',
-           cal.value, macros.protein_g, macros.carbs_g, macros.fats_g,
-           d.serving_size || null, req.user.id, orgIdOf(req)]
-        );
-        meal = rows[0];
-
-        for (const line of foodLines) {
-          await db.query(
-            `INSERT INTO diet_meal_foods (id, meal_id, food_id, name, quantity, unit, grams,
-               calories, protein_g, carbs_g, fats_g, fiber_g, nutrition_source, sort_order)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'reference',$13)`,
-            [randomUUID(), mealId, line.food_id, line.name, line.quantity, line.unit,
-              line.grams, line.calories, line.protein_g, line.carbs_g, line.fats_g,
-              line.fiber_g, line.sort_order],
-          );
-        }
-        await db.query('COMMIT');
-      } catch (err) {
-        await db.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        db.release();
-      }
-    }
+    const meal = await createMeal({
+      meal: {
+        name: d.name.trim(),
+        description: d.description || null,
+        mealType: d.meal_type || 'breakfast',
+        calories: cal.value,
+        proteinG: macros.protein_g,
+        carbsG: macros.carbs_g,
+        fatsG: macros.fats_g,
+        servingSize: d.serving_size || null,
+        createdBy: req.user.id,
+        organizationId: orgIdOf(req),
+      },
+      foodLines,
+    });
 
     res.status(201).json({ message: 'Meal created', meal });
   } catch (err) {

@@ -245,8 +245,59 @@ async function updateAssignmentStatus({ id, orgId, status }) {
   return rows[0] || null;
 }
 
+const INSERT_MEAL = `
+  INSERT INTO meals (id, name, description, meal_type, calories,
+    protein_g, carbs_g, fats_g, serving_size, created_by, organization_id)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`;
+
+const INSERT_MEAL_FOOD = `
+  INSERT INTO diet_meal_foods (id, meal_id, food_id, name, quantity, unit, grams,
+    calories, protein_g, carbs_g, fats_g, fiber_g, nutrition_source, sort_order)
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'reference',$13)`;
+
+/**
+ * A meal and its food lines.
+ *
+ * A meal with no lines is one statement, unchanged from the manual path. With
+ * lines, both writes share a transaction: a meal must never be saved without
+ * the ingredients it was built from.
+ */
+async function createMeal({ meal, foodLines }) {
+  const params = [randomUUID(), meal.name, meal.description, meal.mealType,
+    meal.calories, meal.proteinG, meal.carbsG, meal.fatsG, meal.servingSize,
+    meal.createdBy, meal.organizationId];
+
+  if (!foodLines.length) {
+    const { rows } = await pool.query(INSERT_MEAL, params);
+    return rows[0];
+  }
+
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const { rows } = await db.query(INSERT_MEAL, params);
+    const mealId = rows[0].id;
+
+    for (const line of foodLines) {
+      await db.query(INSERT_MEAL_FOOD, [
+        randomUUID(), mealId, line.food_id, line.name, line.quantity, line.unit,
+        line.grams, line.calories, line.protein_g, line.carbs_g, line.fats_g,
+        line.fiber_g, line.sort_order,
+      ]);
+    }
+
+    await db.query('COMMIT');
+    return rows[0];
+  } catch (err) {
+    await db.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    db.release();
+  }
+}
+
 module.exports = {
-  createTemplate, upsertTracker, updateAssignmentStatus,
+  createTemplate, upsertTracker, updateAssignmentStatus, createMeal,
   normaliseTemplate, normaliseTracker, DietInputError,
   GOALS, ASSIGNMENT_STATUSES,
 };
