@@ -40,19 +40,16 @@ WHERE keep.slug = 'open-palm-kettlebell-clean'
   AND keep.archived_at IS NULL
   AND dup.archived_at IS NULL;
 
--- ── 2. Repoint plans and history ─────────────────────────────────────────
--- A plain update is safe here: none of these tables is unique on
--- (owner, exercise), so two rows for the same movement simply collapse.
+-- ── 2. Repoint live plans and history ────────────────────────────────────
+-- Only the canonical tables that still live in `public`. The training-domain
+-- half was moved to `archive` by 193/195 and is never read by the app; the
+-- retired row stays resolvable by id, so history there keeps resolving.
+-- A plain update is safe: neither table is unique on (owner, exercise).
 
 UPDATE workout_exercises w
 SET exercise_id = p.keep_id
 FROM _open_palm_pair p
 WHERE w.exercise_id = p.dup_id;
-
-UPDATE workout_template_exercises t
-SET exercise_id = p.keep_id
-FROM _open_palm_pair p
-WHERE t.exercise_id = p.dup_id;
 
 UPDATE workout_session_exercises s
 SET exercise_id = p.keep_id,
@@ -60,16 +57,6 @@ SET exercise_id = p.keep_id,
 FROM _open_palm_pair p
 JOIN exercises k ON k.id = p.keep_id
 WHERE s.exercise_id = p.dup_id;
-
-UPDATE exercise_performances x
-SET exercise_id = p.keep_id
-FROM _open_palm_pair p
-WHERE x.exercise_id = p.dup_id;
-
-UPDATE personal_records r
-SET exercise_id = p.keep_id
-FROM _open_palm_pair p
-WHERE r.exercise_id = p.dup_id;
 
 -- ── 3. Merge rows that are unique per (owner, exercise) ──────────────────
 -- Dropping one side would erase a client's max or a trainer's usage count.

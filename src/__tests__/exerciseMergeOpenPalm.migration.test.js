@@ -33,20 +33,25 @@ describe('304 merge open-palm kettlebell clean', () => {
     expect(body).toMatch(/dup\.archived_at IS NULL/);
   });
 
-  it('repoints every usage table before retiring the duplicate', () => {
+  it('repoints every live usage table before retiring the duplicate', () => {
     const retire = body.indexOf('SET deleted_at = NOW()');
     expect(retire).toBeGreaterThan(-1);
 
-    for (const table of [
-      'workout_exercises',
-      'workout_template_exercises',
-      'workout_session_exercises',
-      'exercise_performances',
-      'personal_records',
-    ]) {
+    for (const table of ['workout_exercises', 'workout_session_exercises']) {
       const at = body.indexOf(`UPDATE ${table}`);
       expect(at).toBeGreaterThan(-1);
       expect(at).toBeLessThan(retire);
+    }
+  });
+
+  it('never touches tables 193/195 moved to the archive schema', () => {
+    for (const table of [
+      'workout_template_exercises',
+      'exercise_performances',
+      'personal_records',
+    ]) {
+      expect(body).not.toMatch(new RegExp(`UPDATE ${table}\\b`));
+      expect(body).not.toMatch(new RegExp(`FROM ${table}\\b`));
     }
   });
 
