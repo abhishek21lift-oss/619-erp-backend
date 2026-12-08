@@ -675,6 +675,14 @@ router.post('/reset-password', async (req, res) => {
 
 // GET /api/auth/me
 router.get('/me', (req, res, next) => {
+  // A Bearer token IS the identity, and auth() already prefers it over every
+  // cookie. In particular an impersonation hand-off reaches this tab as a
+  // Bearer with only the operator's platform cookies in the jar; the gates
+  // below would read "no trainer cookie" as a visitor and answer {user:null},
+  // dropping the operator on the trainer's sign-in page.
+  const bearer = /^Bearer\s+\S/.test(String(req.headers.authorization || ''));
+  if (bearer) return next();
+
   // A caller holding neither cookie is a visitor, not an expired session.
   // Answering 401 sent the app's 401 → refresh → retry path on every landing
   // page visit, and the failed refresh then fired the "session expired"
