@@ -36,6 +36,7 @@ const { QUEUE_NAMES } = require('../../jobs/queue');
 const dockerRecovery = require('./container-recovery');
 const restartVerification = require('./restart-verification');
 const coordination = require('./coordination');
+const approvals = require('./approvals.service');
 const queueCollector = require('./collectors/queue.collector');
 const aiConfig = require('../../lib/ai/config');
 const aiGateway = require('../../lib/ai/gateway');
@@ -756,7 +757,7 @@ function list() {
  * @param {string} [opts.confirm]     must equal the command name for destructive ones
  * @param {boolean} [opts.dryRun]     describe without executing
  */
-async function run(name, { req, queue, confirm, dryRun = false } = {}) {
+async function run(name, { req, queue, confirm, dryRun = false, approvalId } = {}) {
   const cmd = COMMANDS[name];
   if (!cmd) {
     const err = new Error(`Unknown command: ${name}`);
@@ -810,6 +811,30 @@ async function run(name, { req, queue, confirm, dryRun = false } = {}) {
     };
   }
 
+  // ── Dual control ──────────────────────────────────────────────────────────
+  //
+  // With two or more active operators, a destructive command needs a second
+  // operator's approval. The request is created and returned with 202; nothing
+  // runs. A solo deployment keeps the typed confirmation above and records
+  // that the action was not dual-controlled.
+  //
+  // `validateForRun` deliberately does not claim the approval yet: a cooldown
+  // refusal below must leave it usable until it expires.
+  let approval = null;
+  if (cmd.destructive) {
+    if (approvalId) {
+      approval = await approvals.validateForRun({
+        id: approvalId, command: name, queue: queue ?? null, userId: req?.user?.id,
+      });
+    } else {
+      const gate = await approvals.mode();
+      if (gate.required) {
+        const row = await approvals.request({ command: name, queue: queue ?? null, req });
+        return { approval_required: true, approval: approvals.publicApproval(row) };
+      }
+    }
+  }
+
   // ── Cooldown ──────────────────────────────────────────────────────────────
   //
   // Stops a double-click firing a restart twice and a stuck operator hammering
@@ -828,6 +853,14 @@ async function run(name, { req, queue, confirm, dryRun = false } = {}) {
     err.code = 'COOLDOWN';
     err.retry_in_ms = cooldown.retry_in_ms;
     throw err;
+  }
+
+  // Claim the approval only now that every guard has passed. Single-use and
+  // atomic: if another press already consumed it, this one must not run.
+  if (cmd.destructive && approvalId) {
+    approval = await approvals.consume({
+      id: approvalId, command: name, queue: queue ?? null, userId: req?.user?.id,
+    });
   }
 
   // ── Pre-flight health, for the destructive rungs only ─────────────────────
@@ -865,6 +898,22 @@ async function run(name, { req, queue, confirm, dryRun = false } = {}) {
   const duration = Date.now() - started;
   const healthAfter = capturesHealth ? await platformHealth({ fresh: true }) : null;
 
+  // Keep the outcome with the approval that authorised it. A failure stays
+  // recorded against a consumed approval on purpose: the action may have
+  // partially happened and must not be replayed.
+  if (approval) {
+    await approvals.recordResult({
+      id: approval.id,
+      result: {
+        outcome,
+        summary: output && typeof output === 'object' ? output.summary ?? null : null,
+        error,
+        request_id: req?.id ?? null,
+        executed_at: new Date().toISOString(),
+      },
+    }).catch(() => { /* the run result is what the operator needs */ });
+  }
+
   // Audited whether it worked or not: a failed restart is more interesting
   // than a successful one, and "who pressed this" is the question asked after.
   //
@@ -886,6 +935,17 @@ async function run(name, { req, queue, confirm, dryRun = false } = {}) {
     duration_ms: duration,
     destructive: Boolean(cmd.destructive),
     confirmed: cmd.destructive ? confirm === name : null,
+    // Who asked, who approved, and whether this run was dual-controlled.
+    // `solo` is the honest label for a one-operator deployment, not a failure.
+    approval: approval ? {
+      id: approval.id,
+      requested_by: approval.requested_by,
+      requested_by_name: approval.requested_by_name,
+      approved_by: approval.decided_by,
+      approved_by_name: approval.decided_by_name,
+      decided_at: approval.decided_at,
+    } : null,
+    dual_control: cmd.destructive ? (approval ? 'approved' : 'solo') : null,
     // The failure reason, in the operator's words rather than a stack.
     error,
     health_before: healthBefore,

@@ -107,6 +107,11 @@ const REVIEWED_EXCEPTIONS = {
     'Platform-operator alerting. Both user queries are explicitly ' +
     "WHERE role = 'super_admin', i.e. accounts that have no organization by " +
     'design. Mounted under /api/super-admin behind requireSuperAdmin.',
+  'modules/command-center/approvals.service.js':
+    'Two-operator approval gate. The only users read is a COUNT over ' +
+    'platform_owners JOIN users, filtered to active, non-deleted accounts — ' +
+    'the platform operators themselves, who have no organization by design. ' +
+    'No member or studio row is reachable.',
   'modules/command-center/stream.js':
     'Stream revalidation (Command Center audit CC-6) reads ONE users row by ' +
     'id: the operator the stream ticket was minted for, whose account has no ' +

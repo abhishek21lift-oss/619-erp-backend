@@ -32,21 +32,21 @@ describe('Phase 6 ownership guard', () => {
     expect(result.ok).toBe(true);
   });
 
-  test('all 23 registered dependencies carry an owner, reason and sunset and are unique', () => {
+  test('all 26 registered dependencies carry an owner, reason and sunset and are unique', () => {
     const baseline = loadBaseline();
     const sections = ['legacy_writes', 'legacy_reads', 'ai_direct_reads'];
     const entries = sections.flatMap((section) => (baseline[section] || []).map((entry) => ({
       section, ...entry,
     })));
-    expect(entries).toHaveLength(23);
+    expect(entries).toHaveLength(26);
     const keys = entries.map((entry) => `${entry.section}|${entry.file}|${entry.source}`);
-    expect(new Set(keys).size).toBe(23);
+    expect(new Set(keys).size).toBe(26);
     for (const entry of entries) {
       expect(entry.owner).toBeTruthy();
       expect(entry.reason).toBeTruthy();
       expect(entry.sunset).toBeTruthy();
     }
-    expect(scan().registered).toBe(23);
+    expect(scan().registered).toBe(26);
   });
 
   test('comments naming a retired table are not a read', () => {

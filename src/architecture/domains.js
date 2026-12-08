@@ -459,6 +459,14 @@ const DOMAINS = {
       'platform_billing_settings', 'platform_payment_settings', 'platform_ai_settings',
       'ai_platform_settings', 'system_alerts', 'system_logs',
       'alert_silences', 'command_center_status_samples', 'platform_backup_status',
+      // Two-operator approvals for destructive Command Center commands
+      // (migration 305): the operator's own record, no studio owns it.
+      'platform_command_approvals',
+      // DSAR and legal hold (migration 308). These name an organization, but
+      // the row is the operator's record about that studio and is never read
+      // or written by a tenant role — app_tenant is revoked and FORCE RLS
+      // denies everything.
+      'data_requests', 'legal_holds',
       // `support_tickets` and `support_ticket_messages` are NOT here. See the
       // `support` domain below: they carry organization_id and are read AND
       // written by routes/support.js on the tenant plane, so classifying them

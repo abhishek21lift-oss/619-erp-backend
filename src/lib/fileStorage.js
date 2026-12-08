@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const storageLedger = require('./storageLedger');
+const storageQuota = require('./storageQuota');
 const { NodeHttpHandler } = require('@smithy/node-http-handler');
 
 const UPLOADS_ROOT = path.join(__dirname, '..', '..', 'uploads');
@@ -60,6 +61,9 @@ function getS3Client() {
  */
 async function saveFile(category, filename, buffer, contentType, meta = {}) {
   const key = `${category}/${filename}`;
+  await storageQuota.assertCanWrite({
+    organizationId: meta.organizationId, key, bytes: buffer?.length ?? 0,
+  });
   if (isR2Configured()) {
     await getS3Client().send(new PutObjectCommand({
       Bucket: R2_BUCKET,
@@ -94,10 +98,12 @@ async function saveFile(category, filename, buffer, contentType, meta = {}) {
  */
 async function saveFileFromPath(category, filename, sourcePath, contentType, meta = {}) {
   const key = `${category}/${filename}`;
-  let bytes;
+  const bytes = (await fs.promises.stat(sourcePath)).size;
+  await storageQuota.assertCanWrite({
+    organizationId: meta.organizationId, key, bytes,
+  });
 
   if (isR2Configured()) {
-    bytes = (await fs.promises.stat(sourcePath)).size;
     await getS3Client().send(new PutObjectCommand({
       Bucket: R2_BUCKET,
       Key: key,
@@ -117,7 +123,6 @@ async function saveFileFromPath(category, filename, sourcePath, contentType, met
       await fs.promises.copyFile(sourcePath, dest);
       await fs.promises.rm(sourcePath, { force: true });
     }
-    bytes = (await fs.promises.stat(dest)).size;
   }
 
   storageLedger.record({

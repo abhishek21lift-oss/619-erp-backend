@@ -9,6 +9,9 @@ const path = require('path');
 const { randomUUID } = require('crypto');
 
 jest.mock('../lib/storageLedger', () => ({ record: jest.fn(), recordDelete: jest.fn() }));
+// These tests are about the disk/R2 move, not entitlement; the quota module
+// has its own suite and its real pool must never be touched here.
+jest.mock('../lib/storageQuota', () => ({ assertCanWrite: jest.fn(), StorageQuotaError: class extends Error {} }));
 
 const storageLedger = require('../lib/storageLedger');
 const fileStorage = require('../lib/fileStorage');

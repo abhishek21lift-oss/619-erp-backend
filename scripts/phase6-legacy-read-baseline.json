@@ -4,6 +4,20 @@
   "note": "Every entry is a retained dependency with an owner, a reason and a sunset condition. A new unregistered read or write fails CI. An entry whose read/write has been removed also fails CI, so this file cannot rot.",
   "legacy_writes": [
     {
+      "file": "src/modules/platform/privacy/service.js",
+      "source": "pt_clients.health_conditions",
+      "owner": "PAR-Q / Interview",
+      "reason": "DSAR erasure must clear the medical free-text column on the member profile; the canonical PAR-Q rows are scrubbed or deleted in the same transaction.",
+      "sunset": "When pt_clients.health_conditions is retired in favour of the owned PAR-Q tables."
+    },
+    {
+      "file": "src/modules/platform/privacy/service.js",
+      "source": "pt_clients.injuries",
+      "owner": "PAR-Q / Interview",
+      "reason": "DSAR erasure must clear the legacy injury free-text column; the canonical PAR-Q history is deleted in the same transaction.",
+      "sunset": "When pt_clients.injuries is retired in favour of the owned PAR-Q tables."
+    },
+    {
       "file": "src/modules/progress/assessments.repo.js",
       "source": "pt_clients.weight",
       "owner": "Fitness Testing",
@@ -19,6 +33,13 @@
     }
   ],
   "legacy_reads": [
+    {
+      "file": "src/modules/platform/privacy/service.js",
+      "source": "pt_os_measurements",
+      "owner": "Fitness Testing",
+      "reason": "DSAR export must include the member's historical trainer measurement log as a labelled source; read-only.",
+      "sunset": "When pt_os_measurements is dropped or proven empty and the export stops reading it."
+    },
     {
       "file": "src/modules/client-portal/client-portal.service.js",
       "source": "pt_os_measurements",

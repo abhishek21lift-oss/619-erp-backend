@@ -7,7 +7,7 @@
 
 const router = require('express').Router();
 const {
-  EMAIL_RE, TRIAL_DAYS, audit, bcrypt, crypto, deliverInvitation, detectLogoType, invalidateUserCache, invitations, logger, logoUpload, pool, saveFile, sendPasswordReset, slugify, smtpConfigured, uniqueSlug,
+  EMAIL_RE, TRIAL_DAYS, audit, bcrypt, crypto, deliverInvitation, detectLogoType, invalidateUserCache, invitations, logger, logoUpload, parseStorageLimitMb, pool, saveFile, sendPasswordReset, slugify, smtpConfigured, uniqueSlug,
 } = require('./shared');
 // ── GET /organizations ───────────────────────────────────────────────────────
 router.get('/organizations', async (req, res, next) => {
@@ -187,10 +187,16 @@ router.patch('/organizations/:id', async (req, res, next) => {
       return res.status(400).json({ error: { code: 'VALIDATION', message: "status must be 'active' or 'suspended'" } });
     }
 
+    const limit = parseStorageLimitMb(req.body?.storage_limit_mb);
+    if (!limit.ok) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'storage_limit_mb must be null or a whole number of megabytes, 0 or more' } });
+    }
+
     const sets = [];
     const params = [req.params.id];
     if (name !== undefined)   { params.push(String(name).trim()); sets.push(`name = $${params.length}`); }
     if (status !== undefined) { params.push(status);              sets.push(`status = $${params.length}`); }
+    if (limit.value !== undefined) { params.push(limit.value);    sets.push(`storage_limit_mb = $${params.length}`); }
     if (!sets.length) return res.status(400).json({ error: { code: 'VALIDATION', message: 'Nothing to update' } });
     sets.push('updated_at = now()');
 
@@ -213,7 +219,9 @@ router.patch('/organizations/:id', async (req, res, next) => {
       invalidateUserCache();
     }
 
-    await audit(req, 'org_updated', 'organization', req.params.id, { name, status });
+    await audit(req, 'org_updated', 'organization', req.params.id, {
+      name, status, ...(limit.value !== undefined && { storage_limit_mb: limit.value }),
+    });
     res.json({ data: rows[0] });
   } catch (err) { next(err); }
 });
