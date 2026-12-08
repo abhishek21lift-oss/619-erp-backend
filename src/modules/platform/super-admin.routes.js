@@ -101,6 +101,9 @@ router.use(require('./super-admin/knowledge'));
 router.use(require('./super-admin/invitations'));
 router.use(require('./super-admin/support'));
 router.use(require('./super-admin/storage'));
+// Data & Privacy: DSAR export/erasure and legal holds. Platform-only tables,
+// owner grant on erasure and hold release, inside the same guarded mount.
+router.use(require('./super-admin/privacy'));
 router.use(require('./super-admin/registrations'));
 router.use(require('./super-admin/mail'));
 // Hostinger: the hosting/domains/DNS/VPS console, its encrypted credential and

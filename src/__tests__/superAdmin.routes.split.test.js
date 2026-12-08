@@ -126,6 +126,7 @@ describe('super-admin API — the H-03 split', () => {
     // AI Operations: the full model inventory, read on demand.
     'GET /command-center/ai/models',
     'GET /command-center/alerts',
+    'GET /command-center/approvals',
     // Persisted card status (migration 240) and the incident timeline over
     // system_alerts + activity_log. Deliberate additions, not refactor drift.
     'GET /command-center/availability',
@@ -142,6 +143,8 @@ describe('super-admin API — the H-03 split', () => {
     'GET /command-center/timeline',
     'GET /coupons',
     'GET /coupons/:id/redemptions',
+    // Data & Privacy (super-admin/privacy.js): DSAR requests and legal holds.
+    'GET /data-requests',
     'GET /features',
     'GET /features/:key/overrides',
     // Hostinger super-admin console (super-admin/hostinger.js). Deliberate
@@ -162,6 +165,7 @@ describe('super-admin API — the H-03 split', () => {
     'GET /impersonation/sessions/:id/actions',
     'GET /invitations',
     'GET /invitations/:id/events',
+    'GET /legal-holds',
     'GET /mail/status',
     'GET /organizations',
     'GET /organizations/:id',
@@ -225,6 +229,7 @@ describe('super-admin API — the H-03 split', () => {
     'PATCH /features/:key',
     'PATCH /organizations/:id',
     'PATCH /organizations/:id/subscription/expiry',
+    'PATCH /plans/:code',
     'PATCH /support/tickets/:id',
     'PATCH /users/:id',
     'POST /ai/knowledge',
@@ -238,11 +243,17 @@ describe('super-admin API — the H-03 split', () => {
     'POST /announcements/:id/send',
     'POST /command-center/alerts/:id/ack',
     'POST /command-center/alerts/:id/resolve',
+    'POST /command-center/approvals/:id/approve',
+    'POST /command-center/approvals/:id/deny',
     'POST /command-center/commands/:name',
     'POST /command-center/guardian/:id/explain',
     'POST /command-center/silences',
     'POST /command-center/stream-ticket',
     'POST /coupons',
+    'POST /data-requests',
+    'POST /data-requests/:id/erase',
+    'POST /data-requests/:id/export',
+    'POST /data-requests/:id/reject',
     'POST /hostinger/approvals/:id/deny',
     'POST /hostinger/assistant',
     'POST /hostinger/credential',
@@ -258,6 +269,8 @@ describe('super-admin API — the H-03 split', () => {
     'POST /invitations/:id/cancel',
     'POST /invitations/:id/link',
     'POST /invitations/:id/resend',
+    'POST /legal-holds',
+    'POST /legal-holds/:id/release',
     // Mail health, added so an invisible SMTP outage can be diagnosed without
     // shell access to the box. GET verifies credentials without sending;
     // POST sends one real message and reports the SMTP dialogue.

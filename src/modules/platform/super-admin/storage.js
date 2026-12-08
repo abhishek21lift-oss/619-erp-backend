@@ -9,6 +9,7 @@ const router = require('express').Router();
 const {
   pool,
 } = require('./shared');
+const { MB, resolveLimit } = require('../../../lib/storageQuota');
 // ═══════════════════════════════════════════════════════════════════════════
 //  STORAGE ACCOUNTING
 //
@@ -118,6 +119,8 @@ router.get('/storage/by-studio', async (req, res, next) => {
     const [result, since] = await Promise.all([
       pool.query(
         `SELECT o.id AS organization_id, o.name AS organization_name, o.plan_code,
+                o.storage_limit_mb AS org_limit_mb,
+                p.storage_limit_mb AS plan_limit_mb,
                 COALESCE(SUM(s.bytes) FILTER (WHERE s.deleted_at IS NULL), 0)::bigint AS bytes,
                 count(*) FILTER (WHERE s.deleted_at IS NULL)::int                     AS objects,
                 COALESCE(SUM(s.bytes) FILTER (WHERE s.deleted_at IS NOT NULL), 0)::bigint AS deleted_bytes,
@@ -125,15 +128,26 @@ router.get('/storage/by-studio', async (req, res, next) => {
                 max(s.created_at) FILTER (WHERE s.deleted_at IS NULL)                 AS last_upload_at
            FROM storage_objects s
            JOIN organizations o ON o.id = s.organization_id
-          GROUP BY o.id, o.name, o.plan_code
-          ORDER BY 4 DESC`
+           LEFT JOIN subscription_plans p ON p.code = o.plan_code
+          GROUP BY o.id, o.name, o.plan_code, o.storage_limit_mb, p.storage_limit_mb
+          ORDER BY bytes DESC`
       ),
       measuringSince(),
     ]);
     res.json({
-      data: result.rows.map((r) => ({
-        ...r, bytes: Number(r.bytes), deleted_bytes: Number(r.deleted_bytes),
-      })),
+      data: result.rows.map((r) => {
+        const { org_limit_mb, plan_limit_mb, ...row } = r;
+        const { limitMb, source } = resolveLimit(org_limit_mb, plan_limit_mb);
+        const bytes = Number(row.bytes);
+        return {
+          ...row,
+          bytes,
+          deleted_bytes: Number(row.deleted_bytes),
+          limit_mb: limitMb,
+          limit_source: source,
+          at_limit: limitMb !== null && bytes >= limitMb * MB,
+        };
+      }),
       meta: { measuring_since: since },
     });
   } catch (err) { next(err); }

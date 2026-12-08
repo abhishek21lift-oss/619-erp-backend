@@ -257,6 +257,114 @@ async function claimNotification(alertId) {
   }
 }
 
+// ── Time-based escalation ───────────────────────────────────────────────────
+
+/** A positive whole number of minutes, clamped to a day; bad values use the default. */
+function minutesEnv(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 1 ? Math.min(Math.trunc(n), 1440) : fallback;
+}
+
+/** The attempt cap, clamped to 10; 0 disables time escalation. */
+function maxAttemptsEnv(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 0 ? Math.min(Math.trunc(n), 10) : fallback;
+}
+
+/**
+ * Re-announce alerts nobody has acknowledged.
+ *
+ * A warning that has sat open for `warningMinutes` is lifted to critical — a
+ * second operator who missed the first page is not going to read a warning
+ * badge twice as attentively. A critical alert re-announces every
+ * `criticalMinutes` until it is acknowledged or resolved, up to `maxAttempts`.
+ *
+ * The claim is a conditional UPDATE keyed on the `notified_at` we read, so two
+ * API instances evaluating together produce one announcement. The cap is
+ * re-checked in that statement too: the SELECT is a hint, not the authority.
+ *
+ * `muted` is the same silence list the pass already read. A silenced alert is
+ * skipped and NOT claimed, so it still escalates after the window closes if the
+ * condition is still open — the same rule the first announcement follows.
+ *
+ * @param {object} [opts]
+ * @param {Array<{source: string|null}>} [opts.muted]
+ * @param {number} [opts.warningMinutes]
+ * @param {number} [opts.criticalMinutes]
+ * @param {number} [opts.maxAttempts]
+ * @returns {Promise<Array<object>>} rows this caller claimed and announced.
+ */
+async function escalateStale({
+  muted = [],
+  warningMinutes = minutesEnv('ALERT_ESCALATE_WARNING_MINUTES', 30),
+  criticalMinutes = minutesEnv('ALERT_ESCALATE_CRITICAL_MINUTES', 15),
+  maxAttempts = maxAttemptsEnv('ALERT_ESCALATION_MAX', 3),
+} = {}) {
+  if (maxAttempts <= 0) return [];
+
+  const { rows: due } = await pool.query(
+    `SELECT id, source, severity, title, reason, notified_at
+       FROM system_alerts
+      WHERE status = 'open'
+        AND escalation_attempts < $3
+        AND (
+          (severity IN ('warning','timeout')
+             AND first_seen_at < NOW() - ($1 || ' minutes')::interval)
+          OR (severity = 'critical'
+             AND COALESCE(notified_at, first_seen_at) < NOW() - ($2 || ' minutes')::interval)
+        )`,
+    [String(warningMinutes), String(criticalMinutes), maxAttempts],
+  );
+
+  const claimed = [];
+  for (const candidate of due) {
+    if (silences.covers(muted, candidate.source)) continue;
+
+    let row;
+    try {
+      const { rows } = await pool.query(
+        `UPDATE system_alerts
+            SET severity = 'critical',
+                escalation_attempts = escalation_attempts + 1,
+                last_escalated_at = NOW(),
+                notified_at = NOW()
+          WHERE id = $1
+            AND status = 'open'
+            AND escalation_attempts < $2
+            AND notified_at IS NOT DISTINCT FROM $3
+          RETURNING *`,
+        [candidate.id, maxAttempts, candidate.notified_at ?? null],
+      );
+      row = rows[0];
+    } catch (err) {
+      logger.warn({ err: err.message, alert: candidate.id }, 'alert escalation claim failed');
+      continue;
+    }
+    if (!row) continue; // another pass won, or it was acknowledged in between
+
+    claimed.push(row);
+    logger.info({
+      alert: row.id, source: row.source, severity: row.severity,
+      attempt: row.escalation_attempts,
+    }, 'system alert escalated by age');
+
+    await pool.query(
+      `INSERT INTO activity_log
+         (user_id, user_name, action, entity_type, entity_id, new_data)
+       VALUES (NULL, 'system', 'system_alert_escalated', 'system_alert', $1, $2)`,
+      [row.id, JSON.stringify({
+        source: row.source,
+        severity_before: candidate.severity,
+        severity_after: row.severity,
+        attempt: row.escalation_attempts,
+      })],
+    ).catch((err) => logger.warn({ err: err.message, alert: row.id }, 'alert escalation audit failed'));
+
+    await notify(row);
+  }
+  return claimed;
+}
+
 /**
  * The evaluation currently in flight, if any.
  *
@@ -377,6 +485,13 @@ async function evaluateOnce({ fresh = false } = {}) {
     }
   }
 
+  // Time-based escalation runs last so it sees the state this pass settled on,
+  // and its own failure never fails the evaluation.
+  out.timeEscalated = await escalateStale({ muted }).catch((err) => {
+    logger.warn({ err: err.message }, 'alert escalation sweep failed');
+    return [];
+  });
+
   return out;
 }
 
@@ -408,7 +523,7 @@ async function upsertObservation(card, prior, escalated) {
         SET last_seen_at = NOW(),
             occurrences  = occurrences + 1,
             reason       = $2,
-            severity     = $3,
+            severity     = CASE WHEN escalation_attempts > 0 THEN 'critical' ELSE $3 END,
             notified_at  = CASE WHEN $4::boolean THEN NULL ELSE notified_at END
       WHERE id = $1
       RETURNING *`,
@@ -549,8 +664,9 @@ async function resolve(id, req) {
 function _resetStreaks() { streaks._reset(); }
 
 module.exports = {
-  evaluate, list, acknowledge, resolve, notify, claimNotification,
+  evaluate, escalateStale, list, acknowledge, resolve, notify, claimNotification,
   ALERTING, CONSECUTIVE_TO_OPEN, CONSECUTIVE_TO_CLEAR, SEVERITY_RANK, titleFor,
   STREAK_TTL_MS,
   _resetStreaks,
+  _upsertObservation: upsertObservation,
 };

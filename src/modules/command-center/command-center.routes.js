@@ -13,6 +13,7 @@
 const router = require('express').Router();
 const { registerCollectors, registry, snapshot } = require('./index');
 const commands = require('./commands.service');
+const approvals = require('./approvals.service');
 const alerts = require('./alerts.service');
 const silences = require('./silences.service');
 const timeline = require('./timeline.service');
@@ -145,8 +146,49 @@ router.get('/command-center/cards', wrap(async (_req, res) => {
  * looking more complete than it is.
  */
 router.get('/command-center/commands', wrap(async (_req, res) => {
-  res.json({ data: { commands: commands.list() } });
+  // The approval mode rides with the allow-list so the console can explain the
+  // gate before a press instead of discovering it from a 202.
+  res.json({ data: { commands: commands.list(), approvals: await approvals.mode() } });
 }));
+
+/**
+ * GET /api/super-admin/command-center/approvals
+ *   ?limit=   capped server-side
+ *
+ * The pending queue plus the caller's own recent requests. Expired rows are
+ * marked on read; there is no background sweeper.
+ */
+router.get('/command-center/approvals', wrap(async (req, res) => {
+  res.json({ data: {
+    ...(await approvals.list({ userId: req.user.id, limit: req.query.limit })),
+    mode: await approvals.mode(),
+  } });
+}));
+
+/**
+ * POST /api/super-admin/command-center/approvals/:id/approve
+ * POST /api/super-admin/command-center/approvals/:id/deny
+ * body: { note? }
+ *
+ * Any active platform operator except the requester may decide. Approval does
+ * not execute anything; the requester re-sends the command with `approval_id`.
+ */
+function decide(handler) {
+  return wrap(async (req, res, next) => {
+    try {
+      const data = await handler({
+        id: req.params.id, req, note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      });
+      res.json({ data });
+    } catch (err) {
+      if (!err.status) return next(err);
+      res.status(err.status).json({ error: { code: err.code, message: err.message } });
+    }
+  });
+}
+
+router.post('/command-center/approvals/:id/approve', decide(approvals.approve));
+router.post('/command-center/approvals/:id/deny', decide(approvals.deny));
 
 /**
  * GET /api/super-admin/command-center/ai/models
@@ -176,14 +218,17 @@ router.get('/command-center/ai/models', wrap(async (req, res) => {
  * is on cooldown, 503 means the capability is absent on this deployment.
  */
 router.post('/command-center/commands/:name', wrap(async (req, res, next) => {
-  const { queue, confirm, dryRun } = req.body || {};
+  const { queue, confirm, dryRun, approval_id } = req.body || {};
   try {
     const data = await commands.run(req.params.name, {
       req,
       queue: typeof queue === 'string' ? queue : undefined,
       confirm: typeof confirm === 'string' ? confirm : undefined,
       dryRun: dryRun === true,
+      approvalId: typeof approval_id === 'string' ? approval_id : undefined,
     });
+    // 202: the request is recorded and held. Nothing ran.
+    if (data && data.approval_required) return res.status(202).json({ data });
     res.json({ data });
   } catch (err) {
     if (!err.status) return next(err);

@@ -7,7 +7,7 @@
 
 const router = require('express').Router();
 const {
-  audit, invalidateUserCache, pool, subscription,
+  audit, invalidateUserCache, parseStorageLimitMb, pool, subscription,
 } = require('./shared');
 const { parseStrict } = require('../../../lib/zodNumbers');
 
@@ -267,6 +267,37 @@ router.get('/plans', async (req, res, next) => {
       return { ...p, effective_price_inr: amount, is_launch: isLaunch };
     });
     res.json({ data: { plans: priced, founder_slots_remaining: slots, founder_limit: subscription.FOUNDER_LIMIT } });
+  } catch (err) { next(err); }
+});
+
+// ── PATCH /plans/:code ──────────────────────────────────────────────────────
+// The plan-level storage allowance. Every studio without its own override
+// resolves against this, so one edit moves the whole tier. NULL = unlimited.
+router.patch('/plans/:code', async (req, res, next) => {
+  try {
+    const limit = parseStorageLimitMb(req.body?.storage_limit_mb);
+    if (!limit.ok) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'storage_limit_mb must be null or a whole number of megabytes, 0 or more' } });
+    }
+    if (limit.value === undefined) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'Nothing to update' } });
+    }
+
+    const { rows: [before] } = await pool.query(
+      'SELECT * FROM subscription_plans WHERE code = $1', [req.params.code]
+    );
+    if (!before) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Unknown plan' } });
+
+    const { rows: [plan] } = await pool.query(
+      `UPDATE subscription_plans SET storage_limit_mb = $2, updated_at = now()
+        WHERE code = $1 RETURNING *`,
+      [req.params.code, limit.value]
+    );
+
+    await audit(req, 'plan_updated', 'subscription_plan', req.params.code, {
+      storage_limit_mb: { from: before.storage_limit_mb, to: limit.value },
+    });
+    res.json({ data: plan });
   } catch (err) { next(err); }
 });
 

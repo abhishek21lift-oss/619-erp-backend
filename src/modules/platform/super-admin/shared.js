@@ -35,6 +35,7 @@ const { TRIAL_DAYS } = subscription;
 // 'super_admin' — that is platform-only and cannot be created, edited, or
 // impersonated through this portal. One definition, owned by rbac.js.
 const { TENANT_ROLES } = require('../../../middleware/rbac');
+const { parseStrict } = require('../../../lib/zodNumbers');
 const { invalidFileType } = require('../../../middleware/errorHandler');
 // How long an impersonation session stays valid before the operator must
 // re-enter the studio. Short by design — impersonation is a spot check.
@@ -222,6 +223,19 @@ async function deliverInvitation(invitation, rawToken) {
   return { sent: false, error: recorded };
 }
 
+/**
+ * storage_limit_mb: absent leaves the current value alone, null clears to
+ * unlimited, otherwise a whole number >= 0. Never coerce '' or null to 0 —
+ * that would lock a studio out instead of unlimiting it.
+ */
+function parseStorageLimitMb(raw) {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === null) return { ok: true, value: null };
+  const parsed = parseStrict(raw);
+  if (!parsed.ok || !Number.isInteger(parsed.value) || parsed.value < 0) return { ok: false };
+  return { ok: true, value: parsed.value };
+}
+
 // Only what a domain router actually imports. LOGO_MAX_BYTES, LOGO_SIGNATURES,
 // multer, apiUrl and sendAdminInvitation are deliberately NOT exported: they
 // exist to build logoUpload, detectLogoType and deliverInvitation above, and
@@ -229,6 +243,7 @@ async function deliverInvitation(invitation, rawToken) {
 // an extension point that was never designed.
 module.exports = {
   EMAIL_RE,
+  parseStorageLimitMb,
   IMPERSONATION_TTL,
   IMPERSONATION_TTL_MAX_MINUTES,
   ttlMinutes,
