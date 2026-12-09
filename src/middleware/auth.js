@@ -3,7 +3,7 @@ const jwt = require('jsonwebtoken');
 const pool = require('../db/pool');
 const { computeAccess } = require('../lib/subscription');
 const { resolveOrgId } = require('./tenant');
-const { runWithTenantContext } = require('../lib/tenant-context');
+const { runWithTenantContext, runAsPlatform } = require('../lib/tenant-context');
 const { platformSessionBlocked, TENANT_SESSION_REQUIRED, isTenantPlanePath } = require('./platformAuth');
 const { ROLES, TENANT_ROLES, ALL_ROLES } = require('./rbac');
 const { accessTokenFor } = require('../lib/authSession');
@@ -276,12 +276,18 @@ async function auth(req, res, next) {
 
       let session;
       try {
-        const { rows } = await pool.query(
+        // Platform data, read on the owner connection. This middleware can run
+        // INSIDE an already-open tenant context: the pt-os routers mount `auth`
+        // themselves on top of the mounts in server.js, so the second pass must
+        // not inherit the first pass's org scope. `impersonation_sessions` has
+        // no app_tenant grant by design, so the tenant pool answers 42501 and
+        // every impersonated request fails closed with IMPERSONATION_UNAVAILABLE.
+        const { rows } = await runAsPlatform(() => pool.query(
           `SELECT id, mode, ended_at, revoked_at, expires_at
              FROM impersonation_sessions
             WHERE id = $1 AND operator_id = $2 AND target_user_id = $3 AND organization_id = $4`,
           [sid, decoded.imp.by, user.id, decoded.imp.org]
-        );
+        ));
         session = rows[0];
       } catch (err) {
         // Fails CLOSED. If the grant table cannot be read, the safe answer is
@@ -336,11 +342,11 @@ async function auth(req, res, next) {
         res.on('finish', () => {
           if (res.statusCode >= 400) return;
           const path = (req.originalUrl || req.url || '').split('?')[0].slice(0, 500);
-          pool.query(
+          runAsPlatform(() => pool.query(
             `INSERT INTO impersonation_session_actions (session_id, method, path, status_code)
              VALUES ($1,$2,$3,$4)`,
             [sid, method, path, res.statusCode]
-          ).catch((err) => logger.warn({ err: err.message, sessionId: sid }, 'impersonation action log write failed'));
+          )).catch((err) => logger.warn({ err: err.message, sessionId: sid }, 'impersonation action log write failed'));
         });
       }
     }

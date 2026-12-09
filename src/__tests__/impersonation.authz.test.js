@@ -52,12 +52,22 @@ let mockSession = {
   expires_at: null,
 };
 let mockSessionLookupFails = false;
+// Captures the tenant-context state the middleware ran in, so a test can prove
+// the platform-plane queries were pinned with runAsPlatform rather than
+// inheriting whatever context an outer auth pass opened.
+let mockSessionLookupPlatformWide = null;
+let mockActionLogPlatformWide = null;
 
 jest.mock('../db/pool', () => ({
   query: jest.fn(async (sql) => {
     if (/impersonation_sessions/.test(String(sql))) {
+      mockSessionLookupPlatformWide = require('../lib/tenant-context').isPlatformWide();
       if (mockSessionLookupFails) throw new Error('relation "impersonation_sessions" does not exist');
       return { rows: mockSession ? [{ ...mockSession }] : [], rowCount: mockSession ? 1 : 0 };
+    }
+    if (/impersonation_session_actions/.test(String(sql))) {
+      mockActionLogPlatformWide = require('../lib/tenant-context').isPlatformWide();
+      return { rows: [], rowCount: 1 };
     }
     return { rows: [{ ...mockDbUser }], rowCount: 1 };
   }),
@@ -105,6 +115,8 @@ beforeEach(() => {
   mockDbUser = { ...TARGET_ADMIN };
   mockSession = { id: SESSION_ID, mode: null, ended_at: null, revoked_at: null, expires_at: null };
   mockSessionLookupFails = false;
+  mockSessionLookupPlatformWide = null;
+  mockActionLogPlatformWide = null;
   // auth() caches the resolved user for 30s. Without clearing it, every case
   // after the first would be graded against the first case's row — which is
   // how the deactivation and token_version cases first "failed": the middleware
@@ -279,6 +291,35 @@ describe('5. the session row is authoritative, and revocation is immediate', () 
     const res = await request(appWithAuth()).get('/probe').set('Authorization', `Bearer ${impToken()}`);
     expect(res.status).toBe(503);
     expect(res.body.error.code).toBe('IMPERSONATION_UNAVAILABLE');
+  });
+});
+
+describe('5b. platform reads stay on the owner connection', () => {
+  // Reproduces the live failure: the pt-os routers mount `auth` themselves on
+  // top of the mounts in server.js, so the second pass runs inside the tenant
+  // context the first pass opened. `impersonation_sessions` has no app_tenant
+  // grant by design, so an unpinned lookup answers 42501 and every impersonated
+  // request fails closed with IMPERSONATION_UNAVAILABLE — a working studio
+  // dashboard replaced by "Could not load your studio".
+  function appInsideTenantContext() {
+    const { runWithTenantContext } = require('../lib/tenant-context');
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => runWithTenantContext(ORG_A, () => next(), { platformWide: false }));
+    app.use(auth);
+    app.all('/probe', (req, res) => res.json({ ok: true }));
+    return app;
+  }
+
+  it('reads the session row and writes the action trail as platform data', async () => {
+    const res = await request(appInsideTenantContext())
+      .post('/probe')
+      .set('Authorization', `Bearer ${impToken({ ro: false })}`)
+      .send({ any: 'payload' });
+
+    expect(res.status).toBe(200);
+    expect(mockSessionLookupPlatformWide).toBe(true);
+    expect(mockActionLogPlatformWide).toBe(true);
   });
 });
 
