@@ -267,6 +267,17 @@ describe('API restart (rung 5) and the ladder', () => {
     expect(mockAudit.filter((r) => r.action === verification.ACTION.apiRequested)).toEqual([]);
   });
 
+  test('a single-process deployment is not held behind a rung it does not have', async () => {
+    // Production runs workers in-process (no separate worker container), so
+    // rung 4 is unavailable. Requiring it first would make the API restart —
+    // the only restart that deployment has — a 409 nobody can ever clear.
+    delete process.env.CC_WORKER_CONTAINER;
+    proxyAnswers(204);
+    const out = await commands.run('container.restart', { req: req('api-1'), confirm: 'container.restart' });
+    expect(out.output.outcome).toBe('restart_requested');
+    expect(fetchCalls.map((c) => c.url)).toEqual([expect.stringMatching(/\/erp-api\/restart(\?.*)?$/)]);
+  });
+
   test('after rung 4 it records the request FIRST, then restarts ONLY the API', async () => {
     proxyAnswers(204);
     await commands.run('worker.restart', { req: req('w-1'), confirm: 'worker.restart' });

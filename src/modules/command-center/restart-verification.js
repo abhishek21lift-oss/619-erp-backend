@@ -29,6 +29,7 @@
 const pool = require('../../db/pool');
 const logger = require('../../lib/logger');
 const { runAsPlatform } = require('../../lib/tenant-context');
+const dockerRecovery = require('./container-recovery');
 
 /** When this process started. The API restart is proven against this. */
 const PROCESS_STARTED_AT = new Date(Date.now() - Math.round(process.uptime() * 1000));
@@ -195,6 +196,11 @@ async function defaultQueueHealth() {
  * the very restart it gates.
  */
 async function apiRestartLadderReason() {
+  // A single-process deployment runs its workers inside this container, so
+  // there is no worker rung to try first (production is this shape: no worker
+  // container, RUN_WORKERS unset). Keeping the ordering rule there would make
+  // the API restart — the only rung it has — permanently unreachable.
+  if (dockerRecovery.unavailableReason('worker')) return null;
   const { rows } = await runAsPlatform(() => pool.query(
     `SELECT created_at FROM activity_log
       WHERE action = $1 AND created_at > NOW() - ($2::int * INTERVAL '1 millisecond')

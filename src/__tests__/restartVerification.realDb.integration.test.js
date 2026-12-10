@@ -33,6 +33,11 @@ describeIf('restart verification, against a real database', () => {
   let v;
 
   beforeAll(async () => {
+    // The ladder ordering rule only applies to a deployment that has a
+    // separate worker container; this test is about that split topology.
+    process.env.DOCKER_PROXY_URL = 'http://docker-socket-proxy:2375';
+    process.env.CC_WORKER_CONTAINER = 'erp-worker';
+    process.env.CC_API_CONTAINER = 'erp-api';
     pool = require('../db/pool');
     // A long in-band run makes process.uptime() the whole jest run, so
     // PROCESS_STARTED_AT lands more than the 5-minute verify deadline in the
@@ -54,6 +59,9 @@ describeIf('restart verification, against a real database', () => {
     await clean();
     await pool.query(`DELETE FROM users WHERE id = 'rv-op'`);
     await pool.end();
+    delete process.env.DOCKER_PROXY_URL;
+    delete process.env.CC_WORKER_CONTAINER;
+    delete process.env.CC_API_CONTAINER;
   });
 
   const req = (id) => ({ id, user: { id: 'rv-op', name: 'RV Operator' }, ip: '10.1.1.1', headers: {} });
