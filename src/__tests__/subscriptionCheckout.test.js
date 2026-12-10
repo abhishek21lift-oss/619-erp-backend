@@ -352,6 +352,18 @@ describe('openCheckout', () => {
     expect(cancelParams[0]).toBe(checkout.REQUEST_STATUS.CANCELLED);
   });
 
+  test('switching plans never cancels a request that is awaiting verification', async () => {
+    on(/FROM subscription_payment_requests r WHERE r\.organization_id = \$1 AND r\.status = ANY/,
+      { rows: [aRequest({ plan_code: 'starter', status: checkout.REQUEST_STATUS.AWAITING_VERIFICATION })] });
+
+    await expect(checkout.openCheckout({ orgId: ORG, planCode: 'pro', actor: ACTOR }))
+      .rejects.toMatchObject({ code: 'VERIFICATION_PENDING', status: 409 });
+
+    expect(ranSql(/UPDATE subscription_payment_requests SET status/)).toBe(false);
+    expect(ranSql(/INSERT INTO subscription_payment_requests/)).toBe(false);
+    expect(ranSql(/^ROLLBACK$/)).toBe(true);
+  });
+
   test('the open-request lookup takes a row lock, so two taps cannot both insert', async () => {
     on(/FROM subscription_payment_requests r WHERE r\.organization_id = \$1 AND r\.status = ANY/, { rows: [] });
     on(/SELECT nextval/, { rows: [{ n: 5003 }] });

@@ -253,6 +253,16 @@ async function openCheckout({ orgId, planCode, couponCode, actor }, db = pool) {
       return { request: open, reused: true };
     }
     if (open) {
+      // A request waiting for the operator to verify a transfer is not stale
+      // state to discard: the money may already have moved. Retiring it here
+      // silently dropped the studio's claim from the review queue.
+      if (open.status === REQUEST_STATUS.AWAITING_VERIFICATION) {
+        throw new PaymentError(
+          'VERIFICATION_PENDING',
+          'A payment for another plan is waiting to be verified. Open checkout again after it is reviewed.',
+          409
+        );
+      }
       // Different plan — retire the old one so the unique index frees up.
       await tx.query(
         `UPDATE subscription_payment_requests SET status = $1 WHERE id = $2`,
