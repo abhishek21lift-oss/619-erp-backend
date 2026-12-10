@@ -247,7 +247,9 @@ async function journey(orgId, clientId) {
             EXISTS (SELECT 1 FROM pt_assessments a
                      WHERE a.client_id = c.id AND a.organization_id = c.organization_id) AS has_assessment,
             EXISTS (SELECT 1 FROM pt_goals g
-                     WHERE g.client_id = c.id AND g.organization_id = c.organization_id) AS has_goal,
+                     WHERE g.client_id = c.id AND g.organization_id = c.organization_id
+                       -- Current, paused or completed; archived is history.
+                       AND (g.is_active OR g.status IN ('paused', 'completed'))) AS has_goal,
             EXISTS (SELECT 1 FROM workout_assignments wa
                      WHERE wa.client_id = c.id AND wa.organization_id = c.organization_id
                        AND wa.status = 'active'
