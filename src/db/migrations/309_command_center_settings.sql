@@ -12,6 +12,21 @@
 -- Platform-only, same shape as platform_command_approvals: RLS forced with no
 -- permissive policy, tenant roles revoked. No organization_id on purpose.
 
+-- Rollback (manual; there is no down migration). Run only if this release is
+-- reverted, and revert the frontend first — its Delivery panel reads the new
+-- columns and the `cancelled` status:
+--   BEGIN;
+--   DROP TABLE IF EXISTS platform_command_center_settings;
+--   ALTER TABLE platform_command_approvals
+--     DROP CONSTRAINT IF EXISTS platform_command_approvals_status_check;
+--   ALTER TABLE platform_command_approvals
+--     ADD CONSTRAINT platform_command_approvals_status_check
+--     CHECK (status IN ('pending','approved','denied','expired','consumed'));
+--   DELETE FROM _migrations WHERE filename = '309_command_center_settings.sql';
+--   COMMIT;
+-- Data caveat: a schema rollback loses the settings row (webhook, contact
+-- numbers, thresholds) and any approval row in the new `cancelled` state.
+
 ALTER TABLE platform_command_approvals
   DROP CONSTRAINT IF EXISTS platform_command_approvals_status_check;
 
