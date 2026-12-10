@@ -166,11 +166,11 @@ router.post('/:token/accept', activationLimiter, async (req, res, next) => {
     // itself must land together or not at all.
     await client.query(
       `INSERT INTO activity_log
-         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent)
-       VALUES ($1,$2,'client_login_activated','pt_client',$3,$4,$5,$6)`,
+         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent, organization_id)
+       VALUES ($1,$2,'client_login_activated','pt_client',$3,$4,$5,$6,$7)`,
       [inv.user_id, inv.pt_client_name || null, inv.pt_client_id,
        { invitation_id: inv.id, organization_id: inv.organization_id },
-       req.ip || null, req.get('user-agent') || null]
+       req.ip || null, req.get('user-agent') || null, inv.organization_id]
     );
 
     await client.query('COMMIT');

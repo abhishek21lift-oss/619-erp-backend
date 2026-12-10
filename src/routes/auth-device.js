@@ -116,11 +116,11 @@ async function logEvent(req, action, detail, actor) {
   try {
     await pool.query(
       `INSERT INTO activity_log
-         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent)
-       VALUES ($1, $2, $3, 'webauthn', $4, $5, $6, $7)`,
+         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent, organization_id)
+       VALUES ($1, $2, $3, 'webauthn', $4, $5, $6, $7, $8)`,
       [user?.id || null, user?.name || null, action,
        detail?.entity_id || null, detail || {},
-       req.ip || null, req.get('user-agent') || null]
+       req.ip || null, req.get('user-agent') || null, user?.organization_id || null]
     );
   } catch (err) {
     logger.warn({ err: err.message, action }, 'device activity log failed');
