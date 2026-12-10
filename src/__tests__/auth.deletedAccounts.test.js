@@ -159,6 +159,28 @@ describe('the trainer re-inviting a client restores their login', () => {
     expect(restore).toBeDefined();
     expect(restore.sql).toMatch(/deleted_at = NULL/);
     expect(restore.params[0]).toBe('usr-m');
+
+    // activity_log is tenant_isolation under RLS: a row with no organization_id
+    // is rejected, which rolled the whole invitation transaction back and made
+    // Resend answer 500 in production (2026-12-10). The audit row and the
+    // invitation must carry the same studio.
+    const audit = find(/client_login_invited/);
+    expect(audit.sql).toMatch(/organization_id/);
+    expect(audit.params).toContain('org-1');
+  });
+
+  test('Disable also stamps the studio on its activity_log row', async () => {
+    on(/FROM pt_clients c LEFT JOIN organizations o/, {
+      rows: [{ id: 'ptc-1', name: 'Rohit', email: 'member@example.com', organization_id: 'org-1',
+               user_id: 'usr-m', login_activated: true, studio_name: 'Studio' }],
+    });
+
+    const res = await request(app()).post('/api/client-login/ptc-1/deactivate').send({});
+    expect(res.status).toBe(200);
+
+    const audit = find(/client_login_deactivated/);
+    expect(audit.sql).toMatch(/organization_id/);
+    expect(audit.params).toContain('org-1');
   });
 });
 
