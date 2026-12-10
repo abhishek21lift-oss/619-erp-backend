@@ -81,14 +81,26 @@ jobs:
 
             git checkout --detach "${{ inputs.sha }}"
 
+            # The image carries the commit it was built from, because that is
+            # what /api/health answers and what verify-serving compares. A plain
+            # `docker compose build` passes GIT_SHA=unknown and the gate below
+            # could only fail.
+            export GIT_SHA="$(git rev-parse HEAD)"
+            export BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git rev-parse HEAD > /opt/myptstudio/.backend-deployed-sha.new
+
             cd /opt/myptstudio
-            docker compose build backend
-            docker compose up -d backend
+            # Same service set as deploy.yml: a worker on the bad image is new
+            # code against an old schema even when the API is rolled back.
+            SERVICES="backend"
+            if docker compose config --services | grep -qx worker; then SERVICES="backend worker"; fi
+            docker compose build --build-arg GIT_SHA="$GIT_SHA" --build-arg BUILD_TIME="$BUILD_TIME" $SERVICES
+            docker compose up -d $SERVICES
 
-            git -C /opt/myptstudio/619-erp-backend rev-parse HEAD \
-              > /opt/myptstudio/.backend-deployed-sha
+            # Same gate as the forward deploy: the marker moves only after the
+            # API reports this commit on /api/health. `up -d` exiting 0 is not a
+            # rollback — it is a container that may be serving anything.
+            bash /opt/myptstudio/619-erp-backend/scripts/deploy/verify-serving.sh "$GIT_SHA" /opt/myptstudio backend http://127.0.0.1:5000/api/health /opt/myptstudio/.backend-deployed-sha
 
-            echo "Rolled back. The checkout is now DETACHED — the next normal"
-            echo "deploy runs 'git pull origin main', which will not move a"
-            echo "detached HEAD. Run:  git checkout main  on the box once main"
-            echo "carries the fix, or the next deploy will silently no-op."
+            echo "Rolled back and verified. The next normal deploy starts with"
+            echo "'git checkout main', so the detached HEAD clears itself."
