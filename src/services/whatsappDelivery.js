@@ -30,7 +30,7 @@ async function sendText(opts) {
 
   if (!twilioWhatsappConfigured()) {
     logger.warn(
-      { to, template },
+      { template },
       'whatsapp not_configured (set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_WHATSAPP_FROM)'
     );
     return { status: 'not_configured', provider_id: null };

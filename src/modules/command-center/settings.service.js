@@ -57,6 +57,8 @@ function mergeHostThresholds(raw) {
 function publicSettings(row) {
   return {
     alert_webhook_url: row?.alert_webhook_url ?? null,
+    alert_sms_numbers: row?.alert_sms_numbers ?? [],
+    alert_whatsapp_numbers: row?.alert_whatsapp_numbers ?? [],
     host_thresholds: mergeHostThresholds(row?.host_thresholds),
     updated_at: row?.updated_at ?? null,
   };
@@ -65,7 +67,8 @@ function publicSettings(row) {
 async function get({ fresh = false } = {}) {
   if (!fresh && cache && Date.now() - cachedAt < TTL_MS) return cache;
   const { rows } = await q(
-    `SELECT alert_webhook_url, host_thresholds, updated_at
+    `SELECT alert_webhook_url, alert_sms_numbers, alert_whatsapp_numbers,
+            host_thresholds, updated_at
        FROM platform_command_center_settings WHERE id = TRUE`,
   );
   cache = publicSettings(rows[0]);
@@ -107,6 +110,26 @@ function validWebhook(value) {
   return url.toString();
 }
 
+/**
+ * An operator-maintained list of E.164 numbers. Deduplicated so the same phone
+ * in both channels is one send per channel, and never echoed in an error — the
+ * invalid value is personal data, the rule is not.
+ */
+function validNumbers(value, label) {
+  if (!Array.isArray(value)) throw invalid(`${label} must be a list of phone numbers`);
+  if (value.length > 10) throw invalid(`${label} accepts at most 10 numbers`);
+  const out = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') throw invalid(`${label} must contain phone numbers`);
+    const number = raw.trim();
+    if (!/^\+[1-9]\d{6,14}$/.test(number)) {
+      throw invalid(`${label} entries must be E.164 (+country code, digits only)`);
+    }
+    if (!out.includes(number)) out.push(number);
+  }
+  return out;
+}
+
 function validThresholds(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw invalid('host_thresholds must be an object');
@@ -140,11 +163,21 @@ async function update({ body = {}, req }) {
   const current = await get({ fresh: true });
   const next = {
     alert_webhook_url: current.alert_webhook_url,
+    alert_sms_numbers: current.alert_sms_numbers,
+    alert_whatsapp_numbers: current.alert_whatsapp_numbers,
     host_thresholds: current.host_thresholds,
   };
   let changed = false;
   if (Object.prototype.hasOwnProperty.call(body, 'alert_webhook_url')) {
     next.alert_webhook_url = validWebhook(body.alert_webhook_url);
+    changed = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'alert_sms_numbers')) {
+    next.alert_sms_numbers = validNumbers(body.alert_sms_numbers, 'alert_sms_numbers');
+    changed = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'alert_whatsapp_numbers')) {
+    next.alert_whatsapp_numbers = validNumbers(body.alert_whatsapp_numbers, 'alert_whatsapp_numbers');
     changed = true;
   }
   if (Object.prototype.hasOwnProperty.call(body, 'host_thresholds')) {
@@ -155,22 +188,35 @@ async function update({ body = {}, req }) {
 
   const { rows } = await q(
     `INSERT INTO platform_command_center_settings
-       (id, alert_webhook_url, host_thresholds, updated_by, updated_at)
-     VALUES (TRUE, $1, $2, $3, now())
+       (id, alert_webhook_url, alert_sms_numbers, alert_whatsapp_numbers,
+        host_thresholds, updated_by, updated_at)
+     VALUES (TRUE, $1, $2, $3, $4, $5, now())
      ON CONFLICT (id) DO UPDATE
        SET alert_webhook_url = EXCLUDED.alert_webhook_url,
+           alert_sms_numbers = EXCLUDED.alert_sms_numbers,
+           alert_whatsapp_numbers = EXCLUDED.alert_whatsapp_numbers,
            host_thresholds = EXCLUDED.host_thresholds,
            updated_by = EXCLUDED.updated_by,
            updated_at = now()
-     RETURNING alert_webhook_url, host_thresholds, updated_at`,
-    [next.alert_webhook_url, JSON.stringify(next.host_thresholds), req?.user?.id ?? null],
+     RETURNING alert_webhook_url, alert_sms_numbers, alert_whatsapp_numbers,
+               host_thresholds, updated_at`,
+    [
+      next.alert_webhook_url,
+      next.alert_sms_numbers,
+      next.alert_whatsapp_numbers,
+      JSON.stringify(next.host_thresholds),
+      req?.user?.id ?? null,
+    ],
   );
 
   cache = publicSettings(rows[0]);
   cachedAt = Date.now();
 
+  // Counts, never the numbers: the audit trail is not a contact book.
   await logActivity(req, 'command_center.settings.update', 'command_center_settings', 'global', {
     alert_webhook_url: cache.alert_webhook_url ? 'configured' : null,
+    alert_sms_numbers: cache.alert_sms_numbers.length,
+    alert_whatsapp_numbers: cache.alert_whatsapp_numbers.length,
     host_thresholds: cache.host_thresholds,
   });
 
