@@ -647,11 +647,43 @@ router.post('/reset-password', async (req, res) => {
     // survive — exactly the bug this closes. A data-modifying CTE gives that
     // atomicity without introducing transaction management into a handler that
     // has never had any.
+    //
+    // The is_active clause ends the lockout a reset invitation created. When a
+    // trainer re-issues a client's login (routes/client-login.js), the old
+    // password is disabled until the invitation link is used. If that link
+    // expires, the account was permanently locked: this handler changed the
+    // password but left is_active FALSE, and login filters on it. Completing a
+    // reset proves the mailbox, which is all the invitation is for, so it
+    // restores access. The condition is deliberately narrow: the studio must
+    // still mark the login active (`login_activated`), the organization must
+    // not be suspended, and an unactivated client invitation must exist. A
+    // trainer's Disable clears `login_activated`, and an organization
+    // suspension fails `o.status`, so neither is undone here.
     await pool.query(
       `WITH pw AS (
          UPDATE users
             SET password = $1,
                 token_version = token_version + 1,
+                is_active = is_active OR (
+                  NOT is_active
+                  AND EXISTS (
+                    SELECT 1
+                      FROM pt_clients c
+                      JOIN organizations o ON o.id = c.organization_id
+                     WHERE c.user_id = users.id
+                       AND c.login_activated = TRUE
+                       AND c.deleted_at IS NULL
+                       AND o.status = 'active'
+                       AND EXISTS (
+                         SELECT 1
+                           FROM client_invitations ci
+                          WHERE ci.pt_client_id = c.id
+                            AND ci.user_id = users.id
+                            AND ci.status IN ('pending', 'sent')
+                            AND ci.activated_at IS NULL
+                       )
+                  )
+                ),
                 password_reset_token = NULL,
                 password_reset_expires = NULL,
                 updated_at = NOW()
