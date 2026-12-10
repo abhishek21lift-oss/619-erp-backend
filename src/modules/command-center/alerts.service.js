@@ -142,39 +142,74 @@ async function notify(alert) {
   }
 
   // The self-reference guard. An alert ABOUT mail does not go BY mail.
+  // It still goes by webhook: if SMTP is the broken thing, the other channel
+  // is the one that can still tell somebody.
   if (alert.source === 'smtp') {
     results.email = 'suppressed: the alert is about email delivery';
-    return results;
+  } else {
+    try {
+      const email = require('../../lib/email');
+      if (!email.isConfigured()) {
+        results.email = 'not configured';
+      } else {
+        const { rows } = await pool.query(
+          `SELECT email FROM users
+            WHERE role = 'super_admin' AND is_active = TRUE AND deleted_at IS NULL
+              AND email IS NOT NULL`,
+        );
+        for (const u of rows) {
+          await email.sendRaw(
+            {
+              to: u.email,
+              subject: `[${alert.severity.toUpperCase()}] ${alert.title}`,
+              html: `<p><strong>${alert.title}</strong></p><p>${alert.reason ?? ''}</p>`
+                + `<p>Source: ${alert.source}</p>`,
+            },
+            { to: u.email, subject: alert.title, kind: 'system_alert' },
+          );
+        }
+        results.email = `sent to ${rows.length}`;
+      }
+    } catch (err) {
+      // Expected on this deployment today — SMTP has never delivered. Warn, do
+      // not fail: the in-app notification already landed.
+      logger.warn({ err: err.message, alert: alert.id }, 'alert email notify failed');
+      results.email = `failed: ${err.message}`;
+    }
   }
 
+  // Outbound webhook (Slack incoming webhook or any compatible receiver).
+  // Same rule as email: best-effort, never throws, and the alert row is the
+  // durable record regardless of whether this lands.
+  results.webhook = 'skipped';
   try {
-    const email = require('../../lib/email');
-    if (!email.isConfigured()) {
-      results.email = 'not configured';
-      return results;
+    const { alert_webhook_url: url } = await require('./settings.service').get();
+    if (!url) {
+      results.webhook = 'not configured';
+    } else {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          // `text` is what Slack renders; the structured fields are there for
+          // any receiver that wants to route on severity or source.
+          text: `[${alert.severity.toUpperCase()}] ${alert.title}`
+            + (alert.reason ? ` — ${alert.reason}` : '')
+            + ` (${alert.source})`,
+          severity: alert.severity,
+          source: alert.source,
+          title: alert.title,
+          reason: alert.reason ?? null,
+          alert_id: alert.id,
+          at: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      results.webhook = res.ok ? 'sent' : `failed: HTTP ${res.status}`;
     }
-    const { rows } = await pool.query(
-      `SELECT email FROM users
-        WHERE role = 'super_admin' AND is_active = TRUE AND deleted_at IS NULL
-          AND email IS NOT NULL`,
-    );
-    for (const u of rows) {
-      await email.sendRaw(
-        {
-          to: u.email,
-          subject: `[${alert.severity.toUpperCase()}] ${alert.title}`,
-          html: `<p><strong>${alert.title}</strong></p><p>${alert.reason ?? ''}</p>`
-            + `<p>Source: ${alert.source}</p>`,
-        },
-        { to: u.email, subject: alert.title, kind: 'system_alert' },
-      );
-    }
-    results.email = `sent to ${rows.length}`;
   } catch (err) {
-    // Expected on this deployment today — SMTP has never delivered. Warn, do
-    // not fail: the in-app notification already landed.
-    logger.warn({ err: err.message, alert: alert.id }, 'alert email notify failed');
-    results.email = `failed: ${err.message}`;
+    logger.warn({ err: err.message, alert: alert.id }, 'alert webhook notify failed');
+    results.webhook = `failed: ${err.message}`;
   }
 
   return results;

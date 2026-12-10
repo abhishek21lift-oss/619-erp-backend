@@ -10,6 +10,7 @@ process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://u:p@127.0.0
 jest.mock('../db/pool', () => ({ query: jest.fn() }));
 jest.mock('../lib/tenant-context', () => ({ runAsPlatform: (fn) => fn() }));
 jest.mock('../lib/logger', () => ({ error: jest.fn(), warn: jest.fn(), info: jest.fn() }));
+jest.mock('../lib/email', () => ({ isConfigured: () => false, sendRaw: jest.fn() }));
 
 const pool = require('../db/pool');
 const approvals = require('../modules/command-center/approvals.service');
@@ -130,6 +131,81 @@ describe('approve and deny', () => {
     pool.query.mockResolvedValueOnce({ rows: [] });
     await expect(approvals.approve({ id: 'missing', req: other }))
       .rejects.toMatchObject({ status: 404, code: 'APPROVAL_NOT_FOUND' });
+  });
+});
+
+describe('cancel', () => {
+  it('lets the requester pull back their own pending request', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [row({ status: 'cancelled', decision_note: 'Cancelled by the requester' })] });
+    const out = await approvals.cancel({ id: 'a1', req });
+    expect(out.status).toBe('cancelled');
+    const [sql, params] = pool.query.mock.calls[0];
+    expect(sql).toContain("SET status = 'cancelled'");
+    expect(params).toEqual(['a1', 'u1']);
+  });
+
+  it('refuses to cancel another operator’s request', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [row()] });
+    await expect(approvals.cancel({ id: 'a1', req: other }))
+      .rejects.toMatchObject({ status: 403, code: 'APPROVAL_NOT_YOURS' });
+  });
+
+  it('refuses a request that is already decided', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [row({ status: 'denied' })] });
+    await expect(approvals.cancel({ id: 'a1', req }))
+      .rejects.toMatchObject({ status: 409, code: 'APPROVAL_NOT_PENDING' });
+  });
+
+  it('refuses an expired request', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [row({ expires_at: past })] });
+    await expect(approvals.cancel({ id: 'a1', req }))
+      .rejects.toMatchObject({ status: 409, code: 'APPROVAL_EXPIRED' });
+  });
+
+  it('404s an unknown request', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
+    await expect(approvals.cancel({ id: 'missing', req }))
+      .rejects.toMatchObject({ status: 404, code: 'APPROVAL_NOT_FOUND' });
+  });
+});
+
+describe('notify other operators', () => {
+  it('writes one in-app notification per other operator when a request is opened', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [] })                         // expire
+      .mockResolvedValueOnce({ rows: [] })                         // no existing
+      .mockResolvedValueOnce({ rows: [row()] })                    // insert
+      .mockResolvedValueOnce({ rows: [{ id: 'u2', email: null }] }) // operators
+      .mockResolvedValueOnce({ rows: [] });                        // notification insert
+
+    await approvals.request({ command: 'queue.clearFailed', queue: 'email', req, label: 'Clear failed jobs' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const notice = pool.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO notifications'));
+    expect(notice[1]).toEqual([
+      'u2',
+      'Approval needed: Clear failed jobs (email)',
+      'Ops One requested Clear failed jobs (email). Another operator must approve it within 15 minutes.',
+      'a1',
+      '/platform?tab=health',
+    ]);
+  });
+
+  it('does not notify on a request that already existed', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [row()] });
+    await approvals.request({ command: 'queue.clearFailed', queue: 'email', req });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(pool.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO notifications'))).toBe(false);
   });
 });
 

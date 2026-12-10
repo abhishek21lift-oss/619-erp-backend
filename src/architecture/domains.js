@@ -462,6 +462,9 @@ const DOMAINS = {
       // Two-operator approvals for destructive Command Center commands
       // (migration 305): the operator's own record, no studio owns it.
       'platform_command_approvals',
+      // Operator-tunable console settings (migration 309): alert webhook and
+      // host thresholds. Deployment state, not studio data.
+      'platform_command_center_settings',
       // DSAR and legal hold (migration 308). These name an organization, but
       // the row is the operator's record about that studio and is never read
       // or written by a tenant role — app_tenant is revoked and FORCE RLS

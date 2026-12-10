@@ -59,13 +59,17 @@ describe('force logout', () => {
     expect(pool.query.mock.calls.some(([sql]) => /password/i.test(sql))).toBe(false);
   });
 
-  it('refuses to act on a platform account', async () => {
-    pool.query.mockResolvedValueOnce({ rows: [{ ...TENANT, role: 'super_admin' }] });
+  it('can end a platform operator’s sessions — the compromised-account case', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [{ ...TENANT, role: 'super_admin', organization_id: null }] })
+      .mockResolvedValueOnce({ rows: [{ id: 'op-2', token_version: 2 }] })
+      .mockResolvedValue({ rows: [] });
 
     const res = await request(app()).post('/api/super-admin/users/op-2/force-logout');
 
-    expect(res.status).toBe(403);
-    expect(call(/UPDATE users SET token_version/)).toBeUndefined();
+    expect(res.status).toBe(200);
+    expect(call(/UPDATE users SET token_version/)).toBeDefined();
+    expect(call(/UPDATE refresh_tokens/)).toBeDefined();
   });
 
   it('404s on an unknown user', async () => {

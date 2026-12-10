@@ -86,7 +86,7 @@ describe('multi-operator mode', () => {
 
     expect(out).toMatchObject({ approval_required: true, approval: { id: 'a1' } });
     expect(approvals.request).toHaveBeenCalledWith({
-      command: 'queue.clearFailed', queue: 'email', req,
+      command: 'queue.clearFailed', queue: 'email', req, label: 'Clear failed jobs',
     });
     expect(mockQueue.clean).not.toHaveBeenCalled();
     expect(approvals.consume).not.toHaveBeenCalled();

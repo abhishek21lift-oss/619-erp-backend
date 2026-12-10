@@ -1220,6 +1220,11 @@ runMigrationsWithRetry()
     // the request id the console is polling. Never blocks startup and never
     // throws — see modules/command-center/restart-verification.js.
     if (process.env.NODE_ENV !== 'test') {
+      // Operator overrides for the host card are read synchronously from a
+      // cache; prime it once so the first sample uses them, not the defaults.
+      // A failure leaves the defaults in place and costs nothing.
+      require('./modules/command-center/settings.service').prime();
+
       const restartVerification = require('./modules/command-center/restart-verification');
       const { platformHealth } = require('./modules/command-center/commands.service');
       restartVerification.verifyPendingApiRestarts({ health: () => platformHealth({ fresh: true }) })

@@ -14,6 +14,7 @@ const router = require('express').Router();
 const { registerCollectors, registry, snapshot } = require('./index');
 const commands = require('./commands.service');
 const approvals = require('./approvals.service');
+const settings = require('./settings.service');
 const alerts = require('./alerts.service');
 const silences = require('./silences.service');
 const timeline = require('./timeline.service');
@@ -189,6 +190,37 @@ function decide(handler) {
 
 router.post('/command-center/approvals/:id/approve', decide(approvals.approve));
 router.post('/command-center/approvals/:id/deny', decide(approvals.deny));
+
+/**
+ * POST /api/super-admin/command-center/approvals/:id/cancel
+ *
+ * The requester withdrawing their own request. Not a decision — the requester
+ * is still not the second pair of eyes — and it frees the one-pending slot so
+ * a corrected press can queue immediately.
+ */
+router.post('/command-center/approvals/:id/cancel', decide(approvals.cancel));
+
+/**
+ * GET  /api/super-admin/command-center/settings
+ * PUT  /api/super-admin/command-center/settings
+ * body: { alert_webhook_url?, host_thresholds? }
+ *
+ * Operator-tunable alert delivery and host thresholds. The webhook URL is a
+ * credential: it is returned so the operator can see it is configured, but it
+ * is never written to the audit log or a logger.
+ */
+router.get('/command-center/settings', wrap(async (_req, res) => {
+  res.json({ data: await settings.get() });
+}));
+
+router.put('/command-center/settings', wrap(async (req, res, next) => {
+  try {
+    res.json({ data: await settings.update({ body: req.body || {}, req }) });
+  } catch (err) {
+    if (!err.status) return next(err);
+    res.status(err.status).json({ error: { code: err.code, message: err.message } });
+  }
+}));
 
 /**
  * GET /api/super-admin/command-center/ai/models
