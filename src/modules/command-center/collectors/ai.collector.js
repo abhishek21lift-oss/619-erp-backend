@@ -125,9 +125,10 @@ function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }
 
   // ── A/B against D: is each configured model in the catalog, and available? ─
   const catalogReadable = probe?.kind === 'freellmapi' && Array.isArray(probe?.catalog?.models);
+  const configuredStates = catalogReadable ? configuredInCatalog(probe.catalog) : [];
   if (catalogReadable) {
     const seen = new Set();
-    for (const c of configuredInCatalog(probe.catalog)) {
+    for (const c of configuredStates) {
       if (!c.id || seen.has(c.id)) continue;
       seen.add(c.id);
       if (c.in_catalog === false) {
@@ -170,7 +171,9 @@ function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }
   }
 
   const verified = {
-    catalog: catalogReadable,
+    // Every configured tier's presence known — a readable catalog that lists
+    // no models verifies nothing about a concrete model id.
+    catalog: catalogReadable && configuredStates.every((c) => c.in_catalog !== null),
     traffic: served.length > 0,
     gateway: probe?.kind === 'freellmapi'
       && [STATUS.HEALTHY, STATUS.DEGRADED, STATUS.WARNING].includes(verdict?.status),
