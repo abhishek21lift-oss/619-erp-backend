@@ -131,4 +131,19 @@ describe('rollback', () => {
     const step = rb.jobs.rollback.steps.find((s) => /Roll the box back/.test(s.name || ''));
     expect(String(step.with.script)).toMatch(/git cat-file -e/);
   });
+
+  it('verifies the rolled-back build before recording it', () => {
+    // The old script wrote the marker before the build and never asked the
+    // container what it was serving. A build that silently kept the previous
+    // image, or a container that failed to recreate, still reported success —
+    // and the marker named a commit that had never answered a request.
+    const step = rb.jobs.rollback.steps.find((s) => /Roll the box back/.test(s.name || ''));
+    const script = String(step.with.script);
+    // The image must carry the identity /api/health reports.
+    expect(script).toMatch(/--build-arg GIT_SHA="?\$GIT_SHA"?/);
+    // The marker is staged as .new and moved only by the gate on success.
+    expect(script).toContain('.backend-deployed-sha.new');
+    expect(script).toContain('verify-serving.sh');
+    expect(script.indexOf('compose up -d')).toBeLessThan(script.indexOf('verify-serving.sh'));
+  });
 });
