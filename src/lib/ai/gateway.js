@@ -208,7 +208,10 @@ function normaliseModels(json) {
       available: typeof m?.available === 'boolean' ? m.available : null,
       unavailable_reason: str(m?.unavailable_reason, 40),
     };
-    if (entry.provider === 'freellmapi' || isRouterModel(id)) routers.push(entry);
+    // Unified catalogs tag every logical model group `owned_by: "freellmapi"`
+    // because the group is virtual and can be served by several providers.
+    // Only the ids that name a router are routers.
+    if (isRouterModel(id)) routers.push(entry);
     else models.push(entry);
   }
   return { models, routers };
