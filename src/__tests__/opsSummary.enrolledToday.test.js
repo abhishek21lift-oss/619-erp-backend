@@ -168,11 +168,12 @@ describe('the programme panel is derived, not a second query', () => {
     // assignment_id it selected as a row identity.
     expect(SRC).not.toContain('DISTINCT ON (a.client_id)');
     expect(SRC).not.toContain('a.id AS assignment_id');
-    // Three reads of workout_assignments survive and all three are wanted:
-    // the roster's plan-resolving LATERAL, the booked-session plan lookup,
-    // and today_enrolled's NOT EXISTS. Counting them pins that no FOURTH
-    // appears — which is what a re-added panel query would be.
-    expect(SRC.match(/FROM workout_assignments a\b/g) || []).toHaveLength(3);
+    // Two reads of workout_assignments survive and both are wanted: the
+    // roster's plan-resolving LATERAL and today_enrolled's NOT EXISTS.
+    // Counting them pins that no THIRD appears — which is what a re-added
+    // panel query would be. The old booked-session plan lookup went with the
+    // slimmed today_sessions read; Today's Sessions renders roster rows now.
+    expect(SRC.match(/FROM workout_assignments a\b/g) || []).toHaveLength(2);
   });
 
   it('keeps only programme days the plan actually prescribes', () => {

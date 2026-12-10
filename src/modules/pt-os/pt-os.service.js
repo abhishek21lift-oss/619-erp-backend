@@ -851,7 +851,7 @@ async function getTrainerWorkload(orgId) {
 /**
  * getOpsSummary — powers the "Today's Operations" and "Session Activity"
  * dashboard sections.  Returns:
- *   today_sessions   — all pt_sessions scheduled/completed today
+ *   today_sessions   — id + status for the PT slots booked today
  *   today_unscheduled— clients whose PROGRAMME prescribes today's weekday
  *   today_enrolled   — clients whose ENROLMENT says they train today
  *   renewals_due     — active clients whose pt_end_date is within 7 days
@@ -871,44 +871,14 @@ async function getOpsSummary(scope = {}) {
   const orgBare1 = ' AND organization_id = $1';
   const bareParams = [scope.orgId];
 
-  // Today's booked slots, in time order.
-  //
-  // plan_name comes from the client's ACTIVE assignment, via a LATERAL with
-  // LIMIT 1. A plain join would fan a client with two assignments into two
-  // rows of the same appointment — the same defect the Today roster had, found
-  // there against live data.
-  //
-  // It is the programme the client is on, not the session's own title. A
-  // trainer reading a slot wants to know what they are about to coach, and
-  // "PT Session" — which is what title usually holds — does not say.
+  // Today's booked slots, reduced to what the dashboard reads: presence and
+  // status. Today's Sessions renders the rows from the roster, which already
+  // carries the client, trainer and programme names; joining them again here
+  // was a second read of the same day. (`today_unscheduled` still comes from
+  // the roster for the same reason.)
   const { rows: today_sessions } = await pool.query(`
-    SELECT
-      s.id, s.title, s.session_date::TEXT, s.start_time::TEXT, s.end_time::TEXT,
-      s.status, s.notes,
-      c.name  AS client_name,  c.photo_url AS client_photo,
-      t.name  AS trainer_name,
-      wa.plan_name, wa.plan_id
+    SELECT s.id, s.status
     FROM pt_sessions s
-    LEFT JOIN pt_clients c  ON c.id = s.client_id
-    LEFT JOIN trainers t ON t.id = s.trainer_id AND t.organization_id = s.organization_id
-    LEFT JOIN LATERAL (
-      SELECT wp.name AS plan_name, wp.id AS plan_id
-        FROM workout_assignments a
-        JOIN workout_plans wp ON wp.id = a.workout_plan_id
-       WHERE a.client_id = s.client_id AND a.status = 'active'
-       -- The plan that prescribes the session's own day first, then recency.
-       -- Same defect as the Today roster's LATERAL: a client with an
-       -- upper/lower split holds two active assignments, and choosing between
-       -- them on start_date told the trainer they were about to coach Lower
-       -- while the booking fell on an Upper day.
-       ORDER BY (EXISTS (
-                  SELECT 1 FROM workout_exercises we
-                   WHERE we.workout_plan_id = a.workout_plan_id
-                     AND we.day_of_week = EXTRACT(ISODOW FROM s.session_date)::int
-                     AND we.week_number = 1)) DESC,
-                a.start_date DESC
-       LIMIT 1
-    ) wa ON TRUE
     WHERE s.session_date = $1 AND s.deleted_at IS NULL${orgS}
     ORDER BY COALESCE(s.start_time, '00:00'::TIME)
   `, sessParams);
