@@ -215,11 +215,11 @@ async function issueAndSend(req, res, c, { reactivate = false } = {}) {
 
     await client.query(
       `INSERT INTO activity_log
-         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent)
-       VALUES ($1,$2,'client_login_invited','pt_client',$3,$4,$5,$6)`,
+         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent, organization_id)
+       VALUES ($1,$2,'client_login_invited','pt_client',$3,$4,$5,$6,$7)`,
       [req.user.id, req.user.name || null, c.id,
        { invitation_id: invitation.id, email: c.email, reactivate },
-       req.ip || null, req.get('user-agent') || null]
+       req.ip || null, req.get('user-agent') || null, c.organization_id]
     );
 
     await client.query('COMMIT');
@@ -345,10 +345,10 @@ router.post('/:clientId/deactivate', async (req, res, next) => {
     await invites.supersedeOpen(c.id, { client });
     await client.query(
       `INSERT INTO activity_log
-         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent)
-       VALUES ($1,$2,'client_login_deactivated','pt_client',$3,$4,$5,$6)`,
+         (user_id, user_name, action, entity_type, entity_id, new_data, ip_address, user_agent, organization_id)
+       VALUES ($1,$2,'client_login_deactivated','pt_client',$3,$4,$5,$6,$7)`,
       [req.user.id, req.user.name || null, c.id, { user_id: c.user_id },
-       req.ip || null, req.get('user-agent') || null]
+       req.ip || null, req.get('user-agent') || null, c.organization_id]
     );
     await client.query('COMMIT');
     invalidateUserCache(c.user_id);
