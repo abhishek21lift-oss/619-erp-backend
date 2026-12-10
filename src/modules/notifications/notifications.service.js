@@ -164,7 +164,7 @@ const channels = {
       }
     }
 
-    logger.warn({ to }, 'sms not_configured (set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_SMS_FROM)');
+    logger.warn('sms not_configured (set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_SMS_FROM)');
     return { status: 'not_configured', provider_id: null };
   },
 

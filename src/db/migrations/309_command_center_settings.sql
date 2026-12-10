@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS platform_command_center_settings (
   -- NULL/empty = no webhook channel. The value is a credential: never logged,
   -- never returned in the audit trail.
   alert_webhook_url TEXT,
+  -- E.164 numbers that receive the same alert by SMS / WhatsApp. Empty = the
+  -- channel is off. These are operator contact numbers, so they are personal
+  -- data: never logged, never copied into the audit trail (counts only).
+  alert_sms_numbers      TEXT[] NOT NULL DEFAULT '{}',
+  alert_whatsapp_numbers TEXT[] NOT NULL DEFAULT '{}',
   -- Partial overrides of the host collector's defaults. The application merges
   -- this over DEFAULT_HOST_THRESHOLDS, so an empty object means "defaults".
   host_thresholds   JSONB NOT NULL DEFAULT '{}'::jsonb,

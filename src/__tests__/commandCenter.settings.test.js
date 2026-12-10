@@ -98,7 +98,12 @@ describe('update', () => {
       body: { alert_webhook_url: 'https://hooks.example.com/services/secret' }, req,
     });
     const payload = logActivity.mock.calls[0][4];
-    expect(payload).toEqual({ alert_webhook_url: 'configured', host_thresholds: expect.any(Object) });
+    expect(payload).toEqual({
+      alert_webhook_url: 'configured',
+      alert_sms_numbers: 0,
+      alert_whatsapp_numbers: 0,
+      host_thresholds: expect.any(Object),
+    });
     expect(JSON.stringify(payload)).not.toContain('secret');
   });
 
@@ -108,5 +113,40 @@ describe('update', () => {
       .mockResolvedValueOnce({ rows: [row({ alert_webhook_url: null })] });
     const out = await settings.update({ body: { alert_webhook_url: '' }, req });
     expect(out.alert_webhook_url).toBeNull();
+  });
+
+  it('trims and deduplicates operator contact numbers', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [row({ alert_sms_numbers: ['+919876543210'] })] })
+      .mockResolvedValueOnce({ rows: [row({ alert_sms_numbers: ['+919876543210'] })] });
+    const out = await settings.update({
+      body: { alert_sms_numbers: [' +919876543210 ', '+919876543210'] }, req,
+    });
+    expect(out.alert_sms_numbers).toEqual(['+919876543210']);
+  });
+
+  it('rejects a number that is not E.164', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [row()] });
+    await expect(settings.update({ body: { alert_sms_numbers: ['9876543210'] }, req }))
+      .rejects.toMatchObject({ status: 400, code: 'SETTINGS_INVALID' });
+  });
+
+  it('never copies contact numbers into the audit trail', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [row()] })
+      .mockResolvedValueOnce({ rows: [row({
+        alert_sms_numbers: ['+919876543210'],
+        alert_whatsapp_numbers: ['+919876543210'],
+      })] });
+    await settings.update({
+      body: {
+        alert_sms_numbers: ['+919876543210'],
+        alert_whatsapp_numbers: ['+919876543210'],
+      },
+      req,
+    });
+    const payload = logActivity.mock.calls[0][4];
+    expect(payload).toMatchObject({ alert_sms_numbers: 1, alert_whatsapp_numbers: 1 });
+    expect(JSON.stringify(payload)).not.toContain('9876543210');
   });
 });

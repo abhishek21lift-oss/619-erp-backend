@@ -102,6 +102,27 @@ function titleFor(source) {
 
 // ── Channels ────────────────────────────────────────────────────────────────
 
+/** One line, identical on every outbound channel. */
+function alertLine(alert) {
+  return `[${alert.severity.toUpperCase()}] ${alert.title}`
+    + (alert.reason ? ` — ${alert.reason}` : '')
+    + ` (${alert.source})`;
+}
+
+/**
+ * Send the same line to every configured number and report what happened.
+ * Each adapter is bounded (providerTimeout) and returns a status rather than
+ * throwing; one bad number must not stop the others.
+ */
+async function sendToNumbers(numbers, text, send) {
+  const outcomes = await Promise.allSettled(numbers.map((to) => send({ to, body: text })));
+  const statuses = outcomes.map((o) => (o.status === 'fulfilled' ? o.value?.status : 'failed'));
+  const sent = statuses.filter((s) => s === 'sent').length;
+  if (sent === numbers.length) return `sent to ${sent}`;
+  if (sent > 0) return `sent to ${sent}, ${numbers.length - sent} failed`;
+  return statuses.every((s) => s === 'not_configured') ? 'not configured' : 'failed';
+}
+
 /**
  * Announce an alert.
  *
@@ -178,6 +199,39 @@ async function notify(alert) {
     }
   }
 
+  // SMS and WhatsApp use the existing Twilio transports, so no credential or
+  // gateway is duplicated here: an unset TWILIO_* environment reports
+  // "not configured" and the alert row still exists. Push is deliberately not
+  // an operator channel — device_tokens are tenant-scoped and the platform
+  // console has no mobile shell to receive one.
+  results.sms = 'skipped';
+  try {
+    const { alert_sms_numbers: numbers = [] } = await require('./settings.service').get();
+    if (!numbers.length) {
+      results.sms = 'not configured';
+    } else {
+      const { channels } = require('../notifications/notifications.service');
+      results.sms = await sendToNumbers(numbers, alertLine(alert), channels.sms);
+    }
+  } catch (err) {
+    logger.warn({ err: err.message, alert: alert.id }, 'alert sms notify failed');
+    results.sms = `failed: ${err.message}`;
+  }
+
+  results.whatsapp = 'skipped';
+  try {
+    const { alert_whatsapp_numbers: numbers = [] } = await require('./settings.service').get();
+    if (!numbers.length) {
+      results.whatsapp = 'not configured';
+    } else {
+      const { sendText } = require('../../services/whatsappDelivery');
+      results.whatsapp = await sendToNumbers(numbers, alertLine(alert), sendText);
+    }
+  } catch (err) {
+    logger.warn({ err: err.message, alert: alert.id }, 'alert whatsapp notify failed');
+    results.whatsapp = `failed: ${err.message}`;
+  }
+
   // Outbound webhook (Slack incoming webhook or any compatible receiver).
   // Same rule as email: best-effort, never throws, and the alert row is the
   // durable record regardless of whether this lands.
@@ -193,9 +247,7 @@ async function notify(alert) {
         body: JSON.stringify({
           // `text` is what Slack renders; the structured fields are there for
           // any receiver that wants to route on severity or source.
-          text: `[${alert.severity.toUpperCase()}] ${alert.title}`
-            + (alert.reason ? ` — ${alert.reason}` : '')
-            + ` (${alert.source})`,
+          text: alertLine(alert),
           severity: alert.severity,
           source: alert.source,
           title: alert.title,
