@@ -452,6 +452,18 @@ describe('configuration versus reality', () => {
     expect(card.data.reconciliation.findings.map((x) => x.code)).toContain('configured_model_missing');
   });
 
+  it('an empty catalog verifies nothing and does not claim a model is missing', async () => {
+    routes['/v1/models'] = { status: 200, body: { object: 'list', data: [] } };
+    const card = await ai().collect();
+    const rec = card.data.reconciliation;
+    expect(rec.findings.map((x) => x.code)).not.toContain('configured_model_missing');
+    expect(rec.verified.catalog).toBe(false);
+    expect(rec.state).toBe('not_verified');
+    // The freellmapi card must say "Not verified", not "Not in catalog".
+    expect(freellmapi().configuredInCatalog({ models: [], routers: [] }).every((c) => c.in_catalog === null)).toBe(true);
+    expect(card.status).toBe(STATUS.HEALTHY);
+  });
+
   it('traffic served by a model no tier names → mismatch', async () => {
     usage.served = [{ model: 'someone/else', requests: 12, last_at: new Date().toISOString() }];
     const card = await ai().collect();

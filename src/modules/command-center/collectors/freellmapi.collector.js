@@ -48,14 +48,17 @@ function configuredTiers() {
 function configuredInCatalog(catalog) {
   const all = [...(catalog?.models ?? []), ...(catalog?.routers ?? [])];
   const byId = new Map(all.map((m) => [m.id, m]));
+  // A listed entry is evidence of presence. Absence is only evidence when the
+  // catalog actually listed models: an empty list (or an unreadable one) is
+  // UNKNOWN, not "not in catalog".
+  const listed = Array.isArray(catalog?.models) && catalog.models.length > 0;
   return configuredTiers().map(({ tier, id }) => {
     const hit = id ? byId.get(id) : null;
     return {
       tier,
       id: id ?? null,
       router: gateway.isRouterModel(id),
-      // null = the catalog could not be read, so presence is UNKNOWN.
-      in_catalog: catalog?.models ? Boolean(hit) : null,
+      in_catalog: hit ? true : (listed ? false : null),
       available: hit ? hit.available : null,
       unavailable_reason: hit ? hit.unavailable_reason : null,
     };
