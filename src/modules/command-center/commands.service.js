@@ -829,7 +829,7 @@ async function run(name, { req, queue, confirm, dryRun = false, approvalId } = {
     } else {
       const gate = await approvals.mode();
       if (gate.required) {
-        const row = await approvals.request({ command: name, queue: queue ?? null, req });
+        const row = await approvals.request({ command: name, queue: queue ?? null, req, label: cmd.label });
         return { approval_required: true, approval: approvals.publicApproval(row) };
       }
     }

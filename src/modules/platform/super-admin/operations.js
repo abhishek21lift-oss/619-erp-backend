@@ -88,14 +88,23 @@ router.get('/activity', async (req, res, next) => {
 //  handlers above. All four are platform-only and every one is audited.
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Loads any live account, platform or tenant. Force-logout is the one action
+// that reaches a platform operator: a stolen console session is exactly what
+// it exists to end. Every other handler in this file still refuses platform
+// accounts (loadTenantUser below), because editing them or resetting their
+// second factor is privilege escalation, not session hygiene.
+async function loadUser(id) {
+  const { rows } = await pool.query(
+    `SELECT id, name, email, role, organization_id FROM users WHERE id = $1 AND deleted_at IS NULL`, [id]
+  );
+  return rows[0] || null;
+}
+
 // Loads a tenant user, refusing to touch a super_admin. The tenant portal must
 // never be able to act on a platform operator's own account — same guard the
 // existing user handlers apply.
 async function loadTenantUser(id) {
-  const { rows } = await pool.query(
-    `SELECT id, name, email, role, organization_id FROM users WHERE id = $1 AND deleted_at IS NULL`, [id]
-  );
-  const u = rows[0];
+  const u = await loadUser(id);
   if (!u) return { error: 'NOT_FOUND' };
   if (!TENANT_ROLES.includes(u.role)) return { error: 'FORBIDDEN' };
   return { user: u };
@@ -107,11 +116,16 @@ async function loadTenantUser(id) {
 // does not touch the password: "sign this person out everywhere" and "lock
 // them out" are different operator intents and conflating them is how support
 // accidentally locks a paying admin out of their own studio.
+//
+// Platform operators are reachable here too, unlike the other account actions.
+// When an operator's machine or token is compromised, ending their sessions is
+// the incident response; refusing because their role is super_admin would
+// leave the only account with cross-tenant power as the one that cannot be
+// signed out.
 router.post('/users/:id/force-logout', async (req, res, next) => {
   try {
-    const { user, error } = await loadTenantUser(req.params.id);
-    if (error === 'NOT_FOUND') return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'User not found' } });
-    if (error === 'FORBIDDEN') return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Cannot act on a platform account' } });
+    const user = await loadUser(req.params.id);
+    if (!user) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'User not found' } });
 
     // One statement, not two. A bump alone is a fifteen-minute pause: the
     // refresh handler mints a new access token carrying whatever version the

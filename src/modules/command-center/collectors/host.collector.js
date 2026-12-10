@@ -41,6 +41,15 @@ const THRESHOLDS = Object.freeze({
   load: { warning: 2 },
 });
 
+/**
+ * The live thresholds: operator overrides when the settings cache has been
+ * warmed, the defaults above otherwise. Deliberately synchronous — this runs
+ * on the one-second snapshot tick and must neither await a query nor fail.
+ */
+function thresholds() {
+  return require('../settings.service').cachedHostThresholds();
+}
+
 const procDir = () => process.env.HOST_PROC_DIR || '/proc';
 const diskPath = () => process.env.HOST_DISK_PATH || '/';
 
@@ -169,14 +178,15 @@ async function collect({ signal } = {}) {
 
   const problems = [];
   const crit = [];
+  const T = thresholds();
   const m = data.memory.used_ratio;
   const d = disk?.used_ratio;
-  if (m != null && m >= THRESHOLDS.memory.critical) crit.push(`memory ${Math.round(m * 100)}% used`);
-  else if (m != null && m >= THRESHOLDS.memory.warning) problems.push(`memory ${Math.round(m * 100)}% used`);
-  if (d != null && d >= THRESHOLDS.disk.critical) crit.push(`disk ${Math.round(d * 100)}% full`);
-  else if (d != null && d >= THRESHOLDS.disk.warning) problems.push(`disk ${Math.round(d * 100)}% full`);
-  if (cpu.busy != null && cpu.busy >= THRESHOLDS.cpu.warning) problems.push(`CPU ${Math.round(cpu.busy * 100)}% busy`);
-  if (data.load_per_core != null && data.load_per_core >= THRESHOLDS.load.warning) {
+  if (m != null && m >= T.memory.critical) crit.push(`memory ${Math.round(m * 100)}% used`);
+  else if (m != null && m >= T.memory.warning) problems.push(`memory ${Math.round(m * 100)}% used`);
+  if (d != null && d >= T.disk.critical) crit.push(`disk ${Math.round(d * 100)}% full`);
+  else if (d != null && d >= T.disk.warning) problems.push(`disk ${Math.round(d * 100)}% full`);
+  if (cpu.busy != null && cpu.busy >= T.cpu.warning) problems.push(`CPU ${Math.round(cpu.busy * 100)}% busy`);
+  if (data.load_per_core != null && data.load_per_core >= T.load.warning) {
     problems.push(`load ${load.one.toFixed(2)} on ${cpu.cores} core(s)`);
   }
 

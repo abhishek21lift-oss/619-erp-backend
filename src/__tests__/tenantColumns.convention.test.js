@@ -107,6 +107,7 @@ const NO_TENANT_COLUMN_BY_DESIGN = {
   platform_hostinger_credentials: 'The Hostinger API token, AES-256-GCM encrypted. A platform secret: no studio can own it, and deny-all RLS (migration 229, ENABLE + FORCE) is what stops app_tenant reaching the ciphertext even if a grant is added by accident.',
   platform_hostinger_approvals: 'Approved Hostinger operations (plan → confirm → execute). Carries the exact parameters an operator authorised for a destructive server action. Deny-all RLS + FORCE, migration 229; read and written only over the owner connection behind requirePlatformOwner.',
   platform_command_approvals: 'Two-operator approvals for destructive Command Center commands. Platform operators only — a studio cannot request, see or decide one. Deny-all RLS + FORCE, migration 305; mounted under /api/super-admin behind requireSuperAdmin + MFA.',
+  platform_command_center_settings: 'Operator-tunable alert webhook and host thresholds (migration 309). Deployment state, not studio data; deny-all RLS + FORCE, read over the owner connection behind requirePlatformOwner. The webhook is a credential and is never audited.',
 
   // ── 3. Reference libraries — platform-global content every studio draws on ─
   muscles: 'Anatomical reference data shared by every studio\'s exercise library.',

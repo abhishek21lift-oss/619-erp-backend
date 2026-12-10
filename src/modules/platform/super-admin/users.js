@@ -31,6 +31,10 @@
 const router = require('express').Router();
 const pool = require('../../../db/pool');
 const { runAsPlatform } = require('../../../lib/tenant-context');
+const { invalidatePlatformGrant } = require('../../../middleware/platformAuth');
+const {
+  EMAIL_RE, audit, bcrypt, crypto, invalidateUserCache, logger, sendPasswordReset, smtpConfigured,
+} = require('./shared');
 
 // Page size. Capped rather than unbounded: this table is every account on the
 // platform, and an operator who fat-fingers a filter should get a slow page,
@@ -156,6 +160,180 @@ router.get('/users/summary', async (req, res, next) => {
         count(*) FILTER (WHERE deleted_at IS NULL AND last_login < NOW() - INTERVAL '90 days')::int AS dormant_90d
       FROM users`));
     res.json({ data: rows[0] });
+  } catch (err) { next(err); }
+});
+
+// ── Operator accounts ────────────────────────────────────────────────────────
+//
+// A platform operator is TWO facts at once: users.role = 'super_admin' (the
+// only role the platform door admits) and a live platform_owners grant (which
+// sits on no tenant-writable path). Both routes below only ever touch accounts
+// that already satisfy the first, so a studio login cannot be promoted into an
+// operator by accident — it has to be a separate, org-less account.
+//
+// Why creating one is not "grant an existing user": organization_id is what
+// makes a trainer's account theirs. Nulling it to mint an operator would take
+// their studio, their clients and their history away in the same UPDATE. The
+// operator team is its own set of accounts.
+
+/** Mint a password-set link the recipient chooses their own password with. */
+const PASSWORD_SETUP_EXPIRY_MINUTES = Math.min(
+  Math.max(parseInt(process.env.PASSWORD_SETUP_EXPIRY_MINUTES, 10) || 120, 15), 1440
+);
+
+async function issuePasswordSetup(userId) {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex');
+  await pool.query(
+    `UPDATE users
+        SET password_reset_token = $1,
+            password_reset_expires = NOW() + ($2 || ' minutes')::interval
+      WHERE id = $3`,
+    [hashedToken, String(PASSWORD_SETUP_EXPIRY_MINUTES), userId]
+  );
+  return rawToken;
+}
+
+router.post('/users/operators', async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (name.length < 2 || name.length > 120) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'A name between 2 and 120 characters is required' } });
+    }
+    if (email.length > 254 || !EMAIL_RE.test(email)) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'A valid email address is required' } });
+    }
+    // Without SMTP the account could never set a password — reset-password and
+    // reset-MFA both refuse platform accounts on purpose. Refuse before
+    // creating a login nobody can ever use.
+    if (!smtpConfigured()) {
+      return res.status(503).json({
+        error: {
+          code: 'SMTP_NOT_CONFIGURED',
+          message: 'Email is not configured on the server, so the setup link cannot be sent. Set SMTP_HOST, SMTP_USER and SMTP_PASS first.',
+        },
+      });
+    }
+
+    const id = crypto.randomUUID();
+    // A hash of a value nobody holds: login is impossible until the setup link
+    // replaces it. The operator never chooses a password for somebody else.
+    const password = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 12);
+    await pool.query(
+      `WITH created AS (
+         INSERT INTO users (id, name, email, password, role, is_active, organization_id)
+         VALUES ($1, $2, $3, $4, 'super_admin', TRUE, NULL)
+         RETURNING id
+       )
+       INSERT INTO platform_owners (user_id, granted_by, note)
+       SELECT id, $5, 'Created in the operator console' FROM created`,
+      [id, name, email, password, req.user?.id || null]
+    );
+
+    try {
+      const rawToken = await issuePasswordSetup(id);
+      await sendPasswordReset(email, rawToken);
+    } catch (err) {
+      // The account has no working password and no link, so it is not a usable
+      // operator — remove it rather than leave a half-created login behind.
+      await pool.query('DELETE FROM users WHERE id = $1', [id]).catch(() => {});
+      logger.error({ err: err.message, userId: id }, 'operator setup email failed');
+      return res.status(502).json({ error: { code: 'EMAIL_SEND_FAILED', message: `The setup email could not be sent: ${err.message}` } });
+    }
+
+    await audit(req, 'platform_operator_created', 'user', id, { email });
+    res.status(201).json({
+      data: { id, name, email, message: `Operator created. A password setup link was emailed to ${email}.` },
+    });
+  } catch (err) {
+    if (err && err.code === '23505') {
+      return res.status(409).json({ error: { code: 'EMAIL_TAKEN', message: 'An account with that email already exists' } });
+    }
+    next(err);
+  }
+});
+
+// Grant (or restore) the cross-tenant grant. Only an org-less super_admin can
+// hold it, which keeps the operator set separate from every studio's logins.
+router.post('/users/:id/platform-access', async (req, res, next) => {
+  try {
+    const { rows } = await runAsPlatform(() => pool.query(
+      'SELECT id, name, email, role, organization_id FROM users WHERE id = $1 AND deleted_at IS NULL',
+      [req.params.id]
+    ));
+    const user = rows[0];
+    if (!user) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'User not found' } });
+    if (user.role !== 'super_admin' || user.organization_id) {
+      return res.status(409).json({
+        error: {
+          code: 'NOT_A_PLATFORM_ACCOUNT',
+          message: 'Platform access can only be granted to a separate operator account. Create one instead of promoting a studio login.',
+        },
+      });
+    }
+
+    const note = String(req.body?.note || '').trim().slice(0, 500) || null;
+    await pool.query(
+      `INSERT INTO platform_owners (user_id, granted_by, note)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_id) DO UPDATE
+         SET revoked_at = NULL, granted_by = EXCLUDED.granted_by,
+             granted_at = NOW(), note = EXCLUDED.note`,
+      [user.id, req.user?.id || null, note]
+    );
+    invalidatePlatformGrant(user.id);
+    await audit(req, 'platform_operator_granted', 'user', user.id, { email: user.email });
+    res.json({ data: { id: user.id, message: 'Platform access granted' } });
+  } catch (err) { next(err); }
+});
+
+// Revoke access AND end every session in one statement. A revoke that leaves a
+// live JWT behind is a 15-minute grace period for a compromised account.
+router.delete('/users/:id/platform-access', async (req, res, next) => {
+  try {
+    if (req.params.id === req.user?.id) {
+      return res.status(409).json({
+        error: { code: 'CANNOT_REVOKE_SELF', message: 'Another operator must revoke your access. Ask them to do it.' },
+      });
+    }
+
+    const { rows } = await runAsPlatform(() => pool.query(
+      `SELECT u.id, u.email, u.organization_id, (po.user_id IS NOT NULL) AS has_grant
+         FROM users u
+         LEFT JOIN platform_owners po
+                ON po.user_id = u.id AND po.revoked_at IS NULL
+        WHERE u.id = $1 AND u.deleted_at IS NULL`,
+      [req.params.id]
+    ));
+    const user = rows[0];
+    if (!user) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'User not found' } });
+    if (!user.has_grant) {
+      return res.status(409).json({ error: { code: 'NOT_AN_OPERATOR', message: 'That account does not have platform access' } });
+    }
+
+    await pool.query(
+      `WITH revoked AS (
+         UPDATE platform_owners SET revoked_at = NOW()
+          WHERE user_id = $1 AND revoked_at IS NULL
+          RETURNING user_id
+       ), bumped AS (
+         UPDATE users SET token_version = COALESCE(token_version, 0) + 1
+          WHERE id IN (SELECT user_id FROM revoked)
+          RETURNING id
+       ), ended AS (
+         UPDATE refresh_tokens SET revoked_at = NOW()
+          WHERE user_id IN (SELECT id FROM bumped) AND revoked_at IS NULL
+          RETURNING user_id
+       )
+       SELECT id FROM bumped`,
+      [user.id]
+    );
+    invalidateUserCache(user.id);
+    invalidatePlatformGrant(user.id);
+    await audit(req, 'platform_operator_revoked', 'user', user.id,
+      { email: user.email, organization_id: user.organization_id });
+    res.json({ data: { id: user.id, message: 'Platform access revoked and all sessions ended' } });
   } catch (err) { next(err); }
 });
 

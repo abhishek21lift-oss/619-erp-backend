@@ -14,6 +14,8 @@
 
 const pool = require('../../db/pool');
 const { runAsPlatform } = require('../../lib/tenant-context');
+const { escapeHtml } = require('../../lib/escape-html');
+const { frontendUrl } = require('../../lib/frontendUrl');
 const logger = require('../../lib/logger');
 
 const TTL_MS = 15 * 60 * 1000;
@@ -76,6 +78,63 @@ async function mode() {
   }
 }
 
+/**
+ * Tell the other operators that a request is waiting.
+ *
+ * Fire-and-forget: this runs after the row is stored and after the requester
+ * already has their 202, so a slow SMTP server must not turn "approval
+ * requested" into a timeout. In-app notification rows are the durable part;
+ * email is best-effort on top, exactly like alerts.service.
+ *
+ * Never throws.
+ */
+async function notifyPending(row, req, label) {
+  if (!row) return;
+  try {
+    const { rows: operators } = await q(
+      `SELECT u.id, u.email
+         FROM platform_owners o
+         JOIN users u ON u.id = o.user_id
+        WHERE o.revoked_at IS NULL
+          AND u.deleted_at IS NULL
+          AND u.is_active = TRUE
+          AND u.id <> $1`,
+      [row.requested_by],
+    );
+    if (!operators.length) return;
+
+    const who = row.requested_by_name || 'A platform operator';
+    const what = row.queue ? `${label} (${row.queue})` : label;
+    const title = `Approval needed: ${what}`;
+    const body = `${who} requested ${what}. Another operator must approve it within 15 minutes.`;
+    const link = '/platform?tab=health';
+
+    for (const u of operators) {
+      await pool.query(
+        `INSERT INTO notifications (user_id, type, title, body, ref_id, link)
+         VALUES ($1, 'command_approval', $2, $3, $4, $5)`,
+        [u.id, title, body, row.id, link],
+      );
+    }
+
+    const email = require('../../lib/email');
+    if (!email.isConfigured()) return;
+    const url = `${frontendUrl().replace(/\/$/, '')}${link}`;
+    const html = `<p><strong>${escapeHtml(title)}</strong></p>`
+      + `<p>${escapeHtml(body)}</p>`
+      + `<p><a href="${escapeHtml(url)}">Open the Command Center</a></p>`;
+    for (const u of operators) {
+      if (!u.email) continue;
+      await email.sendRaw(
+        { to: u.email, subject: `[Approval needed] ${what}`, html },
+        { to: u.email, subject: title, kind: 'command_approval' },
+      );
+    }
+  } catch (err) {
+    logger.warn({ err: err.message, approval: row.id }, 'approval notify failed');
+  }
+}
+
 async function expireStale(where = '', params = []) {
   await q(
     `UPDATE platform_command_approvals
@@ -90,7 +149,7 @@ async function expireStale(where = '', params = []) {
  * same command and queue. The partial unique index makes the duplicate path a
  * real race rather than a check-then-insert.
  */
-async function request({ command, queue = null, req }) {
+async function request({ command, queue = null, req, label }) {
   const userId = req?.user?.id;
   if (!userId) throw fail(400, 'APPROVAL_NO_ACTOR', 'An approval needs an identified operator');
 
@@ -119,6 +178,7 @@ async function request({ command, queue = null, req }) {
        RETURNING *`,
       [command, queueValue, userId, req?.user?.name ?? null, expiresAt],
     );
+    void notifyPending(rows[0], req, label || command);
     return rows[0];
   } catch (err) {
     // Another press landed between the SELECT and the INSERT. Return its row.
@@ -208,6 +268,43 @@ const approve = ({ id, req, note }) => decide(id, req, note, 'approved');
 const deny = ({ id, req, note }) => decide(id, req, note, 'denied');
 
 /**
+ * Pull back your own request before anybody decides it.
+ *
+ * Deliberately not a decision: `decided_by` stays null, because the requester
+ * is not a second pair of eyes. The pending unique index frees as soon as the
+ * row leaves 'pending', so a corrected press can queue immediately.
+ */
+async function cancel({ id, req }) {
+  const userId = req?.user?.id;
+  if (!userId) throw fail(400, 'APPROVAL_NO_ACTOR', 'An approval needs an identified operator');
+
+  const { rows } = await q(
+    `UPDATE platform_command_approvals
+        SET status = 'cancelled', decided_at = now(),
+            decision_note = COALESCE(decision_note, 'Cancelled by the requester')
+      WHERE id = $1 AND requested_by = $2 AND status = 'pending'
+      RETURNING *`,
+    [id, userId],
+  );
+  if (rows[0]) return publicApproval(rows[0]);
+
+  // The row moved between the press and the write (or was never yours).
+  // Classify against the current row rather than reporting a generic conflict.
+  const { rows: current } = await q(
+    'SELECT * FROM platform_command_approvals WHERE id = $1', [id],
+  );
+  const row = current[0];
+  if (!row) throw fail(404, 'APPROVAL_NOT_FOUND', 'Approval not found');
+  if (row.requested_by !== userId) {
+    throw fail(403, 'APPROVAL_NOT_YOURS', 'Only the operator who requested it may cancel it');
+  }
+  if (row.status === 'expired' || new Date(row.expires_at).getTime() <= Date.now()) {
+    throw fail(409, 'APPROVAL_EXPIRED', 'Approval has expired; there is nothing to cancel');
+  }
+  throw fail(409, 'APPROVAL_NOT_PENDING', `Approval is already ${row.status}`);
+}
+
+/**
  * Check that an approved request may be used for THIS run, without claiming
  * it. The claim is separate so a cooldown refusal does not consume an
  * approval the operator can still use when the cooldown clears.
@@ -274,6 +371,7 @@ module.exports = {
   list,
   approve,
   deny,
+  cancel,
   validateForRun,
   consume,
   recordResult,

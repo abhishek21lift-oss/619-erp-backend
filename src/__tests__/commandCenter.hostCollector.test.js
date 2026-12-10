@@ -12,6 +12,7 @@ const path = require('path');
 jest.mock('../lib/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 
 const host = require('../modules/command-center/collectors/host.collector');
+const settings = require('../modules/command-center/settings.service');
 const { STATUS } = require('../modules/command-center/registry');
 
 const GiB = 1024 ** 3;
@@ -90,6 +91,20 @@ describe('the card', () => {
     const card = await host.collect();
     expect(card.status).toBe(STATUS.CRITICAL);
     expect(card.reason).toMatch(/memory 96% used/);
+  });
+
+  test('an operator override replaces the default memory threshold', async () => {
+    jest.spyOn(settings, 'cachedHostThresholds').mockReturnValue({
+      cpu: { warning: 0.9 },
+      memory: { warning: 0.5, critical: 0.8 },
+      disk: { warning: 0.85, critical: 0.95 },
+      load: { warning: 2 },
+    });
+    writeProc({ memTotalKb: 100 * 1024, memAvailKb: 40 * 1024 }); // 60% used
+    const card = await host.collect();
+    // 60% is healthy under the 85% default and a warning under the override.
+    expect(card.status).toBe(STATUS.WARNING);
+    expect(card.reason).toMatch(/memory 60% used/);
   });
 
   test('a disk at 95% is critical — running out of disk takes the platform down', async () => {
