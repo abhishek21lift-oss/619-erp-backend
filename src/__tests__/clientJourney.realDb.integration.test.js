@@ -147,6 +147,15 @@ describeIf('Client journey, against a real database', () => {
     j = await journey(id);
     expect(j.next).toBe('assessment');
 
+    // An archived goal is history, not a goal the client is working on.
+    await pool.query(`UPDATE pt_goals SET status = 'archived', is_active = false WHERE client_id = $1 AND organization_id = $2`, [id, ORG]);
+    j = await journey(id);
+    expect(states(j)).toMatchObject({ goals: 'todo' });
+    expect(j.next).toBe('goals');
+    await pool.query(`UPDATE pt_goals SET status = 'active', is_active = true WHERE client_id = $1 AND organization_id = $2`, [id, ORG]);
+    j = await journey(id);
+    expect(j.next).toBe('assessment');
+
     await pool.query(`INSERT INTO pt_assessments (client_id, organization_id) VALUES ($1, $2)`, [id, ORG]);
     j = await journey(id);
     expect(states(j)).toMatchObject({ goals: 'done', assessment: 'done', program_design: 'todo' });

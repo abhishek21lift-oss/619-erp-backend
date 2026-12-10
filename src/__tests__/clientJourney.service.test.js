@@ -100,6 +100,16 @@ describe('program_design follows the same eligibility as assign', () => {
   });
 });
 
+describe('the goals step counts a current goal', () => {
+  it('does not satisfy the step from an archived goal', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [row({ has_goal: false })] });
+    const j = await journey(ORG, CLIENT);
+    expect(step(j, 'goals').state).toBe('todo');
+    // The predicate is the fix; the mocked row above cannot prove it.
+    expect(pool.query.mock.calls[0][0]).toContain("(g.is_active OR g.status IN ('paused', 'completed'))");
+  });
+});
+
 describe('structured interview answers are checked before the database', () => {
   const attempt = (body) => createInterview(ORG, CLIENT, 'user-1', body);
 
