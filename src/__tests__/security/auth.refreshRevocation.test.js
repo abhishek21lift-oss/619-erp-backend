@@ -282,6 +282,26 @@ describe('reset-password revokes every refresh token the user had', () => {
   });
 });
 
+// A completed reset also repairs the lockout a reset invitation leaves behind
+// (routes/client-login.js disables the old password until the new link is
+// used). The condition is SQL, so this is a guardrail on the predicates that
+// keep it from undoing a trainer's Disable or a platform suspension.
+describe('reset-password reactivation is narrow', () => {
+  test('only a still-granted login in an active organization with an open invitation qualifies', async () => {
+    const res = await request(app()).post('/api/auth/reset-password')
+      .send({ token: RESET_RAW, password: 'BrandNewPass1!' });
+    expect(res.status).toBe(200);
+
+    const sql = mockSqlLog.find((s) => /UPDATE users SET password/i.test(s));
+    expect(sql).toBeDefined();
+    expect(sql).toMatch(/FROM pt_clients/i);
+    expect(sql).toMatch(/login_activated = TRUE/i);
+    expect(sql).toMatch(/o\.status = 'active'/i);
+    expect(sql).toMatch(/FROM client_invitations/i);
+    expect(sql).toMatch(/NOT is_active/i);
+  });
+});
+
 // ── 2, 3, 4, 12 — change-password keeps the caller signed in ───────────────
 describe('change-password revokes other sessions but keeps the caller', () => {
   test('2. a refresh token from another session is rejected afterwards', async () => {
