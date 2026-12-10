@@ -178,6 +178,27 @@ describe('FreeLLMAPI card', () => {
     expect(card.data.models.routers.map((r) => r.id)).toEqual(['auto']);
   });
 
+  it('unified catalog: owned_by "freellmapi" is a virtual owner, not a router', async () => {
+    // FreeLLMAPI's unified listing advertises one logical group per model and
+    // tags every group `owned_by: "freellmapi"`, because any of several
+    // providers can serve it. Treating that owner as a router made a healthy
+    // gateway report "0 models listed" while it was serving requests.
+    routes['/v1/models'] = {
+      status: 200,
+      body: {
+        object: 'list',
+        data: [
+          { id: 'auto', owned_by: 'freellmapi', available: true, unavailable_reason: null },
+          { id: 'gemini-2.5-flash', owned_by: 'freellmapi', available: true, unavailable_reason: null },
+          { id: 'gpt-oss-120b', owned_by: 'freellmapi', available: false, unavailable_reason: 'no_key' },
+        ],
+      },
+    };
+    const card = await freellmapi().collect();
+    expect(card.data.models).toMatchObject({ total: 2, available: 1, unavailable: 1 });
+    expect(card.data.models.routers.map((r) => r.id)).toEqual(['auto']);
+  });
+
   it('reads only fixed paths on the configured host, and sends the key only to /v1', async () => {
     await freellmapi().collect();
     const paths = fetchCalls.map((c) => new URL(c.url).pathname).sort();
