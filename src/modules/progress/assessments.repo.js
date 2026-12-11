@@ -221,6 +221,27 @@ async function listNutritionAssessments(req, clientId) {
 }
 
 /**
+ * Hard-deletes one assessment row, pinned to the caller's organization.
+ * Returns the deleted row for the activity log, or null when another studio
+ * owns it. `table` is a module constant passed by the route — never a request
+ * value.
+ */
+async function deleteAssessmentRecord(req, table, id) {
+  const params = [id];
+  const org = orgWhere(req, params);
+  const { rows } = await pool.query(
+    `DELETE FROM ${table} WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`,
+    params
+  );
+  return rows[0] || null;
+}
+
+const deleteLifestyleAssessment = (req, id) => deleteAssessmentRecord(req, 'pt_lifestyle_assessments', id);
+const deleteNutritionAssessment = (req, id) => deleteAssessmentRecord(req, 'pt_nutrition_assessments', id);
+const deleteMobilityAssessment = (req, id) => deleteAssessmentRecord(req, 'pt_mobility_performance_assessments', id);
+const deletePostureAssessment = (req, id) => deleteAssessmentRecord(req, 'pt_posture_assessments', id);
+
+/**
  * Rewrites the derived score columns on one row. `cols` keys come from
  * lifestyleAnalysisColumns()/nutritionAnalysisColumns(), never from a request.
  * updated_at is deliberately untouched: this is the same assessment, freshly
@@ -256,4 +277,5 @@ module.exports = {
   insertAssessment, findAssessment, updateAssessment, deleteAssessment, replaceAssessmentLifts,
   syncClientBodyFromLatest, latestNutritionHabits, latestLifestyleHabits, latestParqMedical, deactivateOtherGoals,
   listLifestyleAssessments, listNutritionAssessments, updateLifestyleScores, updateNutritionScores,
+  deleteLifestyleAssessment, deleteNutritionAssessment, deleteMobilityAssessment, deletePostureAssessment,
 };

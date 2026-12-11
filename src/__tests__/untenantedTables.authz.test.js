@@ -138,6 +138,31 @@ describe('lifestyle and nutrition assessments — health data', () => {
     expect(res.status).toBe(400);
     expect(allSql()).not.toMatch(/SELECT \* FROM pt_nutrition_assessments/);
   });
+
+  test.each([
+    ['lifestyle', 'lifestyle-assessments', 'pt_lifestyle_assessments'],
+    ['nutrition', 'nutrition-assessments', 'pt_nutrition_assessments'],
+    ['mobility', 'mobility-performance-assessments', 'pt_mobility_performance_assessments'],
+    ['posture', 'posture-assessments', 'pt_posture_assessments'],
+  ])('deleting another studio\'s %s assessment is 404 and deletes nothing', async (_name, route, table) => {
+    const res = await request(progress()).delete(`/api/progress/${route}/${ROW_A}`);
+    expect(res.status).toBe(404);
+    expectScopedToCaller();
+    expect(allSql()).toContain(`DELETE FROM ${table}`);
+  });
+
+  test('deleting an owned assessment is a scoped, logged hard delete', async () => {
+    const { logActivity } = require('../lib/activityLog');
+    mockRows = [{ id: ROW_A, client_id: CLIENT_A, assessment_number: 3, assessment_date: '2026-12-01' }];
+    const res = await request(progress()).delete(`/api/progress/lifestyle-assessments/${ROW_A}`);
+    expect(res.status).toBe(204);
+    const del = mockQueries.find((q) => q.sql.startsWith('DELETE FROM pt_lifestyle_assessments'));
+    expect(del.params).toEqual([ROW_A, ORG_B]);
+    expect(logActivity).toHaveBeenCalledWith(
+      expect.anything(), 'lifestyle_assessment.delete', 'pt_lifestyle_assessment', ROW_A,
+      expect.objectContaining({ client_id: CLIENT_A, assessment_number: 3 }),
+    );
+  });
 });
 
 // ── Session balances: client PII and sold inventory ─────────────────────────
