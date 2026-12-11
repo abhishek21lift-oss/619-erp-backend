@@ -1510,6 +1510,23 @@ router.patch('/lifestyle-assessments/:id', auth, validate(lifestyleAssessmentUpd
   res.json({ data: rows[0] });
 }));
 
+// Hard delete, org-scoped. These tables have no deleted_at; the activity log
+// keeps the evidence (the fitness-test delete works the same way).
+router.delete('/lifestyle-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
+  const params = [req.params.id];
+  const org = orgWhere(req, params);
+  const { rows } = await pool.query(
+    `DELETE FROM pt_lifestyle_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
+  );
+  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'lifestyle_assessment.delete', 'pt_lifestyle_assessment', rows[0].id, {
+    client_id: rows[0].client_id,
+    assessment_number: rows[0].assessment_number,
+    assessment_date: dbDate(rows[0].assessment_date),
+  });
+  res.status(204).end();
+}));
+
 const nutritionSupplementSchema = z.object({
   name: z.string().trim().min(1).max(100), dose: text(100),
   frequency: text(100), brand: text(100),
@@ -1810,6 +1827,23 @@ router.patch('/nutrition-assessments/:id', auth, validate(nutritionAssessmentUpd
   res.json({ data: rows[0] });
 }));
 
+// Hard delete, org-scoped. These tables have no deleted_at; the activity log
+// keeps the evidence (the fitness-test delete works the same way).
+router.delete('/nutrition-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
+  const params = [req.params.id];
+  const org = orgWhere(req, params);
+  const { rows } = await pool.query(
+    `DELETE FROM pt_nutrition_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
+  );
+  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'nutrition_assessment.delete', 'pt_nutrition_assessment', rows[0].id, {
+    client_id: rows[0].client_id,
+    assessment_number: rows[0].assessment_number,
+    assessment_date: dbDate(rows[0].assessment_date),
+  });
+  res.status(204).end();
+}));
+
 // Scores are the page's 1-5 scale. A 42 used to be stored and pushed the
 // mobility score to 100.
 const bodyRegionSchema = z.object({
@@ -1935,6 +1969,23 @@ router.patch('/mobility-performance-assessments/:id', auth, validate(mobilityPer
   sets.push('updated_at = NOW()');
   const { rows } = await pool.query(`UPDATE pt_mobility_performance_assessments SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, params);
   res.json({ data: withMobilityReferrals(rows[0]) });
+}));
+
+// Hard delete, org-scoped. These tables have no deleted_at; the activity log
+// keeps the evidence (the fitness-test delete works the same way).
+router.delete('/mobility-performance-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
+  const params = [req.params.id];
+  const org = orgWhere(req, params);
+  const { rows } = await pool.query(
+    `DELETE FROM pt_mobility_performance_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
+  );
+  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'mobility_assessment.delete', 'pt_mobility_performance_assessment', rows[0].id, {
+    client_id: rows[0].client_id,
+    assessment_number: rows[0].assessment_number,
+    assessment_date: dbDate(rows[0].assessment_date),
+  });
+  res.status(204).end();
 }));
 
 const postureExerciseSchema = z.object({
@@ -2173,6 +2224,23 @@ router.patch('/posture-assessments/:id', auth, validate(postureAssessmentUpdateS
   sets.push('updated_at = NOW()');
   const { rows } = await pool.query(`UPDATE pt_posture_assessments SET ${sets.join(', ')} WHERE id = $1 RETURNING *`, params);
   res.json({ data: withPostureReferrals(rows[0]) });
+}));
+
+// Hard delete, org-scoped. These tables have no deleted_at; the activity log
+// keeps the evidence (the fitness-test delete works the same way).
+router.delete('/posture-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
+  const params = [req.params.id];
+  const org = orgWhere(req, params);
+  const { rows } = await pool.query(
+    `DELETE FROM pt_posture_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
+  );
+  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'posture_assessment.delete', 'pt_posture_assessment', rows[0].id, {
+    client_id: rows[0].client_id,
+    assessment_number: rows[0].assessment_number,
+    assessment_date: dbDate(rows[0].assessment_date),
+  });
+  res.status(204).end();
 }));
 
 module.exports = router;
