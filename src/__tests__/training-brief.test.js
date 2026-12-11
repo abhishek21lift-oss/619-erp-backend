@@ -326,6 +326,14 @@ describe('lifestyle mental-health facts', () => {
     expect(brief.sections.lifestyle.mental_health_perception).toBe(7);
     expect(brief.sections.lifestyle.stress_management_techniques).toEqual(['exercise', 'therapy']);
   });
+
+  it('collapses duplicate technique keys from a hand-edited row', () => {
+    const brief = buildBrief({
+      client: CLIENT,
+      lifestyle: { assessment_date: '2026-07-01', stress_management_techniques: ['exercise', 'exercise', 'therapy'] },
+    });
+    expect(brief.sections.lifestyle.stress_management_techniques).toEqual(['exercise', 'therapy']);
+  });
 });
 
 describe('ageFrom', () => {

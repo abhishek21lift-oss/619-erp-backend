@@ -1237,6 +1237,9 @@ const lifestyleAssessmentCreateSchema = {
       .refine((v) => !v || !(v.includes('none') && v.length > 1), {
         message: "'none' cannot be combined with another technique",
       })
+      .refine((v) => !v || new Set(v).size === v.length, {
+        message: 'duplicate technique keys are not allowed',
+      })
       .optional().nullable(),
 
     water_intake_liters: numIn(0, 10),

@@ -11,6 +11,7 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint
     WHERE conname = 'pt_lifestyle_assessments_stress_techniques_check'
+      AND conrelid = 'pt_lifestyle_assessments'::regclass
   ) THEN
     ALTER TABLE pt_lifestyle_assessments
       ADD CONSTRAINT pt_lifestyle_assessments_stress_techniques_check
