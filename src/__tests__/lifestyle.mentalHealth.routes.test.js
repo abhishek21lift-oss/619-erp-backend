@@ -74,6 +74,10 @@ describe('the Lifestyle mental-health fields', () => {
     expect((await post({ stress_management_techniques: ['none', 'exercise'] })).status).toBe(400);
   });
 
+  it('rejects duplicate technique keys', async () => {
+    expect((await post({ stress_management_techniques: ['exercise', 'exercise'] })).status).toBe(400);
+  });
+
   it('stores skipped answers as null, not as none', async () => {
     expect((await post({})).status).toBe(201);
     // The two new columns are appended last, after organization_id.
