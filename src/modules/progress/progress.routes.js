@@ -1513,16 +1513,12 @@ router.patch('/lifestyle-assessments/:id', auth, validate(lifestyleAssessmentUpd
 // Hard delete, org-scoped. These tables have no deleted_at; the activity log
 // keeps the evidence (the fitness-test delete works the same way).
 router.delete('/lifestyle-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
-  const params = [req.params.id];
-  const org = orgWhere(req, params);
-  const { rows } = await pool.query(
-    `DELETE FROM pt_lifestyle_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
-  );
-  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
-  await logActivity(req, 'lifestyle_assessment.delete', 'pt_lifestyle_assessment', rows[0].id, {
-    client_id: rows[0].client_id,
-    assessment_number: rows[0].assessment_number,
-    assessment_date: dbDate(rows[0].assessment_date),
+  const deleted = await assessmentsRepo.deleteLifestyleAssessment(req, req.params.id);
+  if (!deleted) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'lifestyle_assessment.delete', 'pt_lifestyle_assessment', deleted.id, {
+    client_id: deleted.client_id,
+    assessment_number: deleted.assessment_number,
+    assessment_date: dbDate(deleted.assessment_date),
   });
   res.status(204).end();
 }));
@@ -1830,16 +1826,12 @@ router.patch('/nutrition-assessments/:id', auth, validate(nutritionAssessmentUpd
 // Hard delete, org-scoped. These tables have no deleted_at; the activity log
 // keeps the evidence (the fitness-test delete works the same way).
 router.delete('/nutrition-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
-  const params = [req.params.id];
-  const org = orgWhere(req, params);
-  const { rows } = await pool.query(
-    `DELETE FROM pt_nutrition_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
-  );
-  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
-  await logActivity(req, 'nutrition_assessment.delete', 'pt_nutrition_assessment', rows[0].id, {
-    client_id: rows[0].client_id,
-    assessment_number: rows[0].assessment_number,
-    assessment_date: dbDate(rows[0].assessment_date),
+  const deleted = await assessmentsRepo.deleteNutritionAssessment(req, req.params.id);
+  if (!deleted) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'nutrition_assessment.delete', 'pt_nutrition_assessment', deleted.id, {
+    client_id: deleted.client_id,
+    assessment_number: deleted.assessment_number,
+    assessment_date: dbDate(deleted.assessment_date),
   });
   res.status(204).end();
 }));
@@ -1974,16 +1966,12 @@ router.patch('/mobility-performance-assessments/:id', auth, validate(mobilityPer
 // Hard delete, org-scoped. These tables have no deleted_at; the activity log
 // keeps the evidence (the fitness-test delete works the same way).
 router.delete('/mobility-performance-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
-  const params = [req.params.id];
-  const org = orgWhere(req, params);
-  const { rows } = await pool.query(
-    `DELETE FROM pt_mobility_performance_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
-  );
-  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
-  await logActivity(req, 'mobility_assessment.delete', 'pt_mobility_performance_assessment', rows[0].id, {
-    client_id: rows[0].client_id,
-    assessment_number: rows[0].assessment_number,
-    assessment_date: dbDate(rows[0].assessment_date),
+  const deleted = await assessmentsRepo.deleteMobilityAssessment(req, req.params.id);
+  if (!deleted) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'mobility_assessment.delete', 'pt_mobility_performance_assessment', deleted.id, {
+    client_id: deleted.client_id,
+    assessment_number: deleted.assessment_number,
+    assessment_date: dbDate(deleted.assessment_date),
   });
   res.status(204).end();
 }));
@@ -2229,16 +2217,12 @@ router.patch('/posture-assessments/:id', auth, validate(postureAssessmentUpdateS
 // Hard delete, org-scoped. These tables have no deleted_at; the activity log
 // keeps the evidence (the fitness-test delete works the same way).
 router.delete('/posture-assessments/:id', auth, requireTrainer, wrap(async (req, res) => {
-  const params = [req.params.id];
-  const org = orgWhere(req, params);
-  const { rows } = await pool.query(
-    `DELETE FROM pt_posture_assessments WHERE id = $1${org} RETURNING id, client_id, assessment_number, assessment_date`, params
-  );
-  if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
-  await logActivity(req, 'posture_assessment.delete', 'pt_posture_assessment', rows[0].id, {
-    client_id: rows[0].client_id,
-    assessment_number: rows[0].assessment_number,
-    assessment_date: dbDate(rows[0].assessment_date),
+  const deleted = await assessmentsRepo.deletePostureAssessment(req, req.params.id);
+  if (!deleted) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+  await logActivity(req, 'posture_assessment.delete', 'pt_posture_assessment', deleted.id, {
+    client_id: deleted.client_id,
+    assessment_number: deleted.assessment_number,
+    assessment_date: dbDate(deleted.assessment_date),
   });
   res.status(204).end();
 }));
