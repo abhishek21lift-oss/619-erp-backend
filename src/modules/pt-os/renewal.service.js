@@ -24,6 +24,7 @@ const { logActivity } = require('../../lib/activityLog');
 const { tenantScope } = require('../../lib/tenant-db');
 const automation = require('../automation/automation.triggers');
 const { hasPtTerm, termRecordCount } = require('../../lib/ptTerm');
+const sessionBalance = require('./session-balance.service');
 const logger = require('../../lib/logger');
 const { syncClientAssignments } = require('./pt-os.service');
 
@@ -137,6 +138,15 @@ async function renewClient(req, clientId, d) {
     updated = rows[0];
 
     const packageName = d.package_type || client.package_type;
+    await sessionBalance.extendTerm(tx, {
+      orgId,
+      clientId,
+      months: d.duration_months,
+      sessionsPerWeek: client.sessions_per_week,
+      startDate: d.pt_start_date,
+      endDate: ptEndDate,
+      packageName,
+    });
     await tx.query(`
       INSERT INTO pt_client_renewals
         (client_id, client_name, trainer_name, old_package, new_package,

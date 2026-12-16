@@ -165,8 +165,8 @@ const DOMAINS = {
     // the table these two names refer to has not existed since 021 applied.
     tables: [
       'pt_packages', 'pt_plans', 'pt_client_subscriptions', 'pt_client_renewals',
-      'holds_freezes', 'session_balance', 'membership_actions',
-      'pt_payment_activations',
+      'holds_freezes', 'session_balance', 'session_balance_consumptions',
+      'membership_actions', 'pt_payment_activations',
     ],
   },
 

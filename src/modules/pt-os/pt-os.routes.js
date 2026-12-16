@@ -35,6 +35,7 @@ const { genReceiptNo } = require('../../db/receipts');
 const { checkTrainingEligibility, screeningSummary, screeningGaps } = require('../../lib/screeningGate');
 const { parseClientPhoto, PhotoInputError } = require('../../lib/clientPhoto');
 const feedback = require('../session-feedback/feedback.service');
+const sessionBalance = require('./session-balance.service');
 
 /**
  * Where a client found the studio.
@@ -698,6 +699,18 @@ router.post('/clients', auth, requireTrainer, validate(ptClientCreateSchema), wr
       return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
     }
 
+    if (creatingTerm) {
+      await sessionBalance.reconcileEnrollment(pool, {
+        orgId: rows[0].organization_id || orgIdOf(req),
+        clientId: rows[0].id,
+        months: rows[0].duration_months,
+        sessionsPerWeek: rows[0].sessions_per_week,
+        startDate: rows[0].pt_start_date,
+        endDate: rows[0].pt_end_date,
+        packageName: rows[0].package_type,
+      });
+    }
+
     await logActivity(req, 'client.create', 'pt_client', rows[0].id, rows[0]);
     const screening = await screeningSummary(rows[0].id);
     res.status(201).json({
@@ -1157,6 +1170,19 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
       params
     ));
     if (rows.length === 0) { rows = null; return refuse(404, { error: { code: 'NOT_FOUND', message: 'Client not found' } }); }
+
+    if (['pt_start_date', 'pt_end_date', 'duration_months', 'sessions_per_week']
+      .some((k) => req.body[k] !== undefined)) {
+      await sessionBalance.reconcileEnrollment(tx, {
+        orgId: rows[0].organization_id || orgIdOf(req),
+        clientId: rows[0].id,
+        months: rows[0].duration_months,
+        sessionsPerWeek: rows[0].sessions_per_week,
+        startDate: rows[0].pt_start_date,
+        endDate: rows[0].pt_end_date,
+        packageName: rows[0].package_type,
+      });
+    }
 
     // Still pending with a term means the screening is not done — whether the
     // term was written by this request or by an earlier provisional enrolment.
@@ -1843,6 +1869,13 @@ router.patch('/sessions/:id', auth, wrap(async (req, res) => {
     );
     const session = result.rows[0];
     if (!session || !completing) return result;
+
+    await sessionBalance.consumeSession(pool, {
+      orgId: scope.orgId,
+      clientId: session.client_id,
+      sourceType: 'pt_session',
+      sourceId: session.id,
+    });
 
     // The request and the client's notification share this transaction when
     // the tenant session is enforced (pool.withTenantSession pins one

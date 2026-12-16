@@ -20,6 +20,7 @@ const { logActivity } = require('../../lib/activityLog');
 const { checkTrainingEligibility } = require('../../lib/screeningGate');
 const { tenantScope, orgIdOf } = require('../../lib/tenant-db');
 const feedback = require('../session-feedback/feedback.service');
+const sessionBalance = require('./session-balance.service');
 // The canonical Today rule. This adapter serialises it; it does not
 // re-implement it — see pt-os.service.getTodayRoster.
 const svc = require('./pt-os.service');
@@ -652,6 +653,14 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
       params
     );
     const session = result.rows[0];
+    if (session && b.status === 'completed' && before && before.status !== 'completed') {
+      await sessionBalance.consumeSession(pool, {
+        orgId: scope.orgId,
+        clientId: session.client_id,
+        sourceType: 'workout_session',
+        sourceId: session.id,
+      });
+    }
     if (!session || !createsFeedback) return result;
 
     // Same transaction when the tenant session is enforced, so the completion

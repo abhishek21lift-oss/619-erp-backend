@@ -10,6 +10,7 @@
 const pool = require('../../db/pool');
 const { today: studioToday, dbDate } = require('../../lib/appTime');
 const { calc1RM } = require('../progress/fitness-scoring');
+const sessionBalance = require('./session-balance.service');
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -167,11 +168,19 @@ async function closeStaleSessions(orgId = null, db = pool) {
                       JOIN workout_sets s ON s.session_exercise_id = wse.id
                      WHERE wse.session_id = ws.id AND s.completed = true
                        AND s.set_type <> 'warmup')
-      RETURNING ws.workout_assignment_id, ws.organization_id`,
+      RETURNING ws.id, ws.client_id, ws.workout_assignment_id, ws.organization_id`,
     [studioToday(), orgId]
   );
   const touched = new Map();
-  for (const r of rows) if (r.workout_assignment_id) touched.set(r.workout_assignment_id, r.organization_id);
+  for (const r of rows) {
+    await sessionBalance.consumeSession(db, {
+      orgId: r.organization_id,
+      clientId: r.client_id,
+      sourceType: 'workout_session',
+      sourceId: r.id,
+    });
+    if (r.workout_assignment_id) touched.set(r.workout_assignment_id, r.organization_id);
+  }
   for (const [assignmentId, org] of touched) await recomputeAssignmentProgress(assignmentId, org, db);
   return rows.length;
 }
