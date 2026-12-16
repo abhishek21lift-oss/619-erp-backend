@@ -30,6 +30,7 @@ const { dbDate, today } = require('./appTime');
 const { genReceiptNo } = require('../db/receipts');
 const logger = require('./logger');
 const automation = require('../modules/automation/automation.triggers');
+const sessionBalance = require('../modules/pt-os/session-balance.service');
 
 // ── Status vocabulary ───────────────────────────────────────────────────────
 const ORDER_STATUS = Object.freeze({
@@ -872,7 +873,7 @@ async function approve({ orderId, orgId, actor }, db = pool) {
     // ── 3. Membership window ──
     const { rows: clientRows } = await tx.query(
       `SELECT id, name, email, mobile, trainer_id, trainer_name, package_type, pt_end_date, organization_id,
-              balance_amount
+              balance_amount, sessions_per_week
          FROM pt_clients WHERE id = $1 FOR UPDATE`,
       [order.client_id]
     );
@@ -961,6 +962,18 @@ async function approve({ orderId, orgId, actor }, db = pool) {
           WHERE id = $4`,
         [window.activated_from, window.activated_to, order.total_amount, member.id]
       );
+    }
+
+    if (!isBalance) {
+      await sessionBalance.extendTerm(tx, {
+        orgId,
+        clientId: member.id,
+        months: order.duration_months,
+        sessionsPerWeek: member.sessions_per_week,
+        startDate: window.activated_from,
+        endDate: window.activated_to,
+        packageName: order.plan_name,
+      });
     }
 
     // ── 4. Finance ledger ──

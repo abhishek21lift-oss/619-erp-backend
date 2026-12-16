@@ -26,6 +26,7 @@ const { today } = require('../../lib/appTime');
 const logger = require('../../lib/logger');
 const feedback = require('../session-feedback/feedback.service');
 const { computePrFlags, recomputeAssignmentProgress, exerciseProgress } = require('../pt-os/workout-log.service');
+const sessionBalance = require('../pt-os/session-balance.service');
 const { findVisibleExercise } = require('../../lib/exercise-access');
 
 class TrainingInputError extends Error {
@@ -432,6 +433,13 @@ async function logMyWorkout(clientId, orgId, userId, body, plans = []) {
       clientId, orgId, sessionId, exercises: w.exercises, prescribed,
     });
 
+    await sessionBalance.consumeSession(tx, {
+      orgId,
+      clientId,
+      sourceType: 'workout_session',
+      sourceId: sessionId,
+    });
+
     await recomputeAssignmentProgress(assignmentId, orgId, tx);
     await tx.query('COMMIT');
   } catch (err) {
@@ -521,6 +529,13 @@ async function submitMyWorkout({ clientId, orgId, sessionId, draft }) {
       await tx.query('ROLLBACK');
       throw new TrainingInputError('This workout has already been submitted.', 409, 'WORKOUT_SUBMITTED');
     }
+
+    await sessionBalance.consumeSession(tx, {
+      orgId,
+      clientId,
+      sourceType: 'workout_session',
+      sourceId: sessionId,
+    });
 
     await recomputeAssignmentProgress(session.workout_assignment_id, orgId, tx);
     await tx.query('COMMIT');

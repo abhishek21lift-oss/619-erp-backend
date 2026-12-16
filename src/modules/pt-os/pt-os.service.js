@@ -1,6 +1,7 @@
 const pool = require('../../db/pool');
 const { today: studioToday, todayShortDay: studioShortDay } = require('../../lib/appTime');
 const { hasPtTermSql } = require('../../lib/ptTerm');
+const sessionBalance = require('./session-balance.service');
 
 async function getBalanceSheet(scope = {}) {
   const params = [scope.orgId];
@@ -449,6 +450,7 @@ async function expireEndedTerms({ today = studioToday() } = {}) {
         AND c.status = 'expired'
         AND a.status = 'active'`
   );
+  await sessionBalance.expireTermBalances(pool, { today });
   return { expired: rows.length, paused, clientIds: rows.map((r) => r.id) };
 }
 
