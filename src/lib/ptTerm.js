@@ -60,7 +60,10 @@ function hasPtTermSql(alias = 'c') {
     OR COALESCE(${alias}.duration_months, 0) > 0
     OR COALESCE(${alias}.final_amount, 0) > 0
     OR EXISTS (SELECT 1 FROM pt_client_renewals ptr WHERE ptr.client_id = ${alias}.id)
-    OR EXISTS (SELECT 1 FROM pt_client_subscriptions pts WHERE pts.client_id = ${alias}.id))`;
+    OR EXISTS (SELECT 1 FROM pt_client_subscriptions pts WHERE pts.client_id = ${alias}.id)
+    OR EXISTS (SELECT 1 FROM pt_terms ptt
+                WHERE ptt.client_id = ${alias}.id
+                  AND ptt.organization_id = ${alias}.organization_id))`;
 }
 
 /** How many term records a client has, for hasPtTerm's second argument. */

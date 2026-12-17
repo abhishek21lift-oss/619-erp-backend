@@ -11,8 +11,8 @@ const SESSION_COLUMNS = `id, to_char(session_date, 'YYYY-MM-DD') AS session_date
   duration_minutes, status`;
 
 /** The trainer this client belongs to, or null when there is no such client. */
-async function trainerForClient(clientId, orgId) {
-  const { rows } = await pool.query(
+async function trainerForClient(clientId, orgId, db = pool) {
+  const { rows } = await db.query(
     `SELECT trainer_id FROM pt_clients
       WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL`,
     [clientId, orgId],
@@ -46,8 +46,8 @@ async function byIdForClient(id, clientId, orgId) {
 /** Book a new session. The partial unique index turns a lost race into 23505. */
 async function insertSession({
   clientId, trainerId, date, start, end, slotMinutes, userId, orgId,
-}) {
-  const { rows } = await pool.query(
+}, db = pool) {
+  const { rows } = await db.query(
     `INSERT INTO pt_sessions
        (client_id, trainer_id, title, session_date, start_time, end_time,
         duration_minutes, created_by, session_type, organization_id)
@@ -75,8 +75,8 @@ async function moveSession({
 }
 
 /** Cancel a scheduled session. */
-async function cancelSession(id, clientId, orgId) {
-  await pool.query(
+async function cancelSession(id, clientId, orgId, db = pool) {
+  await db.query(
     `UPDATE pt_sessions SET status = 'cancelled', updated_at = NOW()
       WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND status = 'scheduled'`,
     [id, clientId, orgId],

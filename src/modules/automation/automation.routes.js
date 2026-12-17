@@ -28,6 +28,7 @@ const { today: studioToday } = require('../../lib/appTime');
 const { clientInOrg } = require('../../lib/orgGuard');
 const repo = require('./automation.repository');
 const automation = require('./automation.triggers');
+const ledger = require('../pt-os/pt-ledger.service');
 
 // The studio trainer only. server.js mounts this router behind requireTrainer
 // too; declaring it here as well means the guard travels with the router and
@@ -227,6 +228,10 @@ router.get('/session-balance', auth, wrap(async (req, res) => {
     `SELECT sb.*, c.name AS client_name, c.mobile AS client_mobile
      FROM session_balance sb JOIN pt_clients c ON c.id = sb.client_id
      WHERE 1=1${org}${extra}
+       AND NOT EXISTS (
+         SELECT 1 FROM pt_terms pt
+          WHERE pt.organization_id = sb.organization_id AND pt.client_id = sb.client_id
+       )
      ORDER BY sb.remaining_sessions ASC, sb.end_date ASC`, params
   );
   res.json({ data: rows });
@@ -240,6 +245,13 @@ router.post('/session-balance', auth, wrap(async (req, res) => {
   // The client id comes from the request body, so it is checked against the
   // caller's studio before a row is stamped with that studio's org.
   if (!await clientInOrg(req, client_id)) return notFound(res, 'Client');
+  const authority = await ledger.authorityFor(pool, { orgId: orgIdOf(req), clientId: client_id });
+  if (authority === 'ledger') {
+    return res.status(409).json({ error: {
+      code: 'USE_PT_LEDGER',
+      message: 'This client uses the PT session ledger. Grant credits through the ledger instead.',
+    } });
+  }
   const { rows } = await pool.query(
     `INSERT INTO session_balance (client_id, total_sessions, used_sessions, package_name, start_date, end_date, organization_id)
      VALUES ($1,$2,0,$3,$4,$5,$6) RETURNING *`,
@@ -253,7 +265,14 @@ router.post('/session-balance/:id/use', auth, wrap(async (req, res) => {
   const org = orgWhere(req, params);
   const { rows } = await pool.query(
     `UPDATE session_balance SET used_sessions = used_sessions + 1, updated_at = NOW()
-     WHERE id = $1${org} AND used_sessions < total_sessions AND status = 'active' RETURNING *`,
+     WHERE id = $1${org} AND used_sessions < total_sessions AND status = 'active'
+       AND term_managed = FALSE
+       AND NOT EXISTS (
+         SELECT 1 FROM pt_terms pt
+          WHERE pt.organization_id = session_balance.organization_id
+            AND pt.client_id = session_balance.client_id
+       )
+     RETURNING *`,
     params
   );
   // Kept as one statement rather than a read-then-write: the increment has to

@@ -31,6 +31,7 @@ const { genReceiptNo } = require('../db/receipts');
 const logger = require('./logger');
 const automation = require('../modules/automation/automation.triggers');
 const sessionBalance = require('../modules/pt-os/session-balance.service');
+const ledger = require('../modules/pt-os/pt-ledger.service');
 
 // ── Status vocabulary ───────────────────────────────────────────────────────
 const ORDER_STATUS = Object.freeze({
@@ -401,7 +402,9 @@ const ORDER_COLUMNS = `
   o.id, o.organization_id, o.order_no, o.client_id, o.plan_id, o.plan_name,
   o.kind, o.duration_months, o.base_amount, o.gst_percent, o.gst_amount, o.total_amount,
   o.upi_id, o.merchant_name, o.status, o.expires_at, o.notes,
-  o.created_by, o.created_at, o.updated_at`;
+  o.created_by, o.created_at, o.updated_at,
+  o.entitlement_mode, o.package_id, o.session_count, o.duration_days,
+  o.sessions_per_week, o.currency`;
 
 /**
  * Create an order, or hand back the one that is already open.
@@ -413,12 +416,28 @@ const ORDER_COLUMNS = `
  * the existing row first so the common case is a clean 200 rather than a
  * caught constraint violation.
  */
+async function resolvePackageSnapshot(orgId, packageId, db = pool) {
+  const { rows } = await db.query(
+    `SELECT id, name, price, session_count, duration_days FROM pt_packages
+      WHERE id = $1 AND organization_id = $2 AND is_active = TRUE`,
+    [packageId, orgId]
+  );
+  return rows[0] || null;
+}
+
 async function createOrder({ orgId, client: memberRow, plan, actor }, db = pool) {
   const settings = await requireActiveSettings(orgId, db);
   const kind = plan.kind === ORDER_KIND.BALANCE ? ORDER_KIND.BALANCE : ORDER_KIND.MEMBERSHIP;
   // A balance is what the member already owes, as the trainer recorded it.
   // Adding GST on top would ask them for more than their balance says.
   const totals = computeTotals(plan.base_amount, kind === ORDER_KIND.BALANCE ? 0 : settings.gst_percent);
+
+  // Catalogue snapshot: exact sessions/days from pt_packages, never the
+  // display months used for legacy membership arithmetic.
+  let packageSnapshot = null;
+  if (plan.plan_id && plan.entitlement_mode === 'catalogue') {
+    packageSnapshot = await resolvePackageSnapshot(orgId, plan.plan_id, db);
+  }
 
   const tx = await db.connect();
   try {
@@ -469,13 +488,19 @@ async function createOrder({ orgId, client: memberRow, plan, actor }, db = pool)
     }
 
     const orderNo = await nextOrderNo(tx);
+    const entitlementMode = kind === ORDER_KIND.BALANCE
+      ? 'balance'
+      : (plan.entitlement_mode || null);
     const { rows } = await tx.query(
       `INSERT INTO payment_orders
          (id, organization_id, order_no, client_id, plan_id, plan_name, duration_months,
           base_amount, gst_percent, gst_amount, total_amount, upi_id, merchant_name,
-          status, expires_at, notes, created_by, kind)
+          status, expires_at, notes, created_by, kind,
+          entitlement_mode, package_id, session_count, duration_days,
+          sessions_per_week, currency)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-               NOW() + ($15 || ' minutes')::interval, $16, $17, $18)
+               NOW() + ($15 || ' minutes')::interval, $16, $17, $18,
+               $19, $20, $21, $22, $23, $24)
        RETURNING ${ORDER_COLUMNS.replace(/o\./g, '')}`,
       [
         randomUUID(), orgId, orderNo, memberRow.id, plan.plan_id || null, plan.plan_name,
@@ -483,6 +508,12 @@ async function createOrder({ orgId, client: memberRow, plan, actor }, db = pool)
         totals.total_amount, settings.upi_id, settings.merchant_name,
         ORDER_STATUS.CREATED, String(settings.order_ttl_minutes), plan.notes || null,
         actor?.id || null, kind,
+        entitlementMode,
+        plan.package_id || plan.plan_id || null,
+        packageSnapshot ? packageSnapshot.session_count : (plan.session_count ?? null),
+        packageSnapshot ? packageSnapshot.duration_days : (plan.duration_days ?? null),
+        plan.sessions_per_week ?? null,
+        plan.currency || 'INR',
       ]
     );
 
@@ -556,13 +587,15 @@ async function createBalanceOrder({ orgId, clientId, actor }, db = pool) {
  */
 async function createRenewalOffer({
   orgId, clientId, durationMonths, amount, packageName, note, validDays, actor,
+  packageId = null, entitlementMode = null, sessionCount = null, durationDays = null,
+  sessionsPerWeek = null, currency = 'INR',
 }, db = pool) {
   const L = RENEWAL_LIMITS;
   const months = Number(durationMonths);
   if (!Number.isInteger(months) || months < L.minMonths || months > L.maxMonths) {
     throw new PaymentError('INVALID_DURATION', `Months must be a whole number from ${L.minMonths} to ${L.maxMonths}.`, 400);
   }
-  const price = round2(Number(amount));
+  let price = round2(Number(amount));
   if (!Number.isFinite(price) || price <= 0 || price > L.maxAmount) {
     throw new PaymentError('INVALID_AMOUNT', 'Enter a price greater than zero.', 400);
   }
@@ -570,9 +603,27 @@ async function createRenewalOffer({
   if (!Number.isInteger(days) || days < L.minValidDays || days > L.maxValidDays) {
     throw new PaymentError('INVALID_VALIDITY', `An offer can stay open for ${L.minValidDays} to ${L.maxValidDays} days.`, 400);
   }
-  const name = String(packageName || '').trim().slice(0, 120)
+  let name = String(packageName || '').trim().slice(0, 120)
     || `PT renewal · ${months} month${months === 1 ? '' : 's'}`;
   const noteText = note ? String(note).trim().slice(0, 500) || null : null;
+  let mode = entitlementMode === 'catalogue' || entitlementMode === 'custom' ? entitlementMode : null;
+  let snapSessionCount = sessionCount == null ? null : Number(sessionCount);
+  let snapDurationDays = durationDays == null ? null : Number(durationDays);
+  const snapSessionsPerWeek = sessionsPerWeek == null ? null : Number(sessionsPerWeek);
+
+  if (packageId) {
+    const pkg = await resolvePackageSnapshot(orgId, packageId, db);
+    if (!pkg) throw new PaymentError('PLAN_NOT_FOUND', 'Package not found', 404);
+    mode = 'catalogue';
+    price = round2(Number(pkg.price));
+    name = String(pkg.name || name).trim().slice(0, 120);
+    snapSessionCount = Number(pkg.session_count);
+    snapDurationDays = Number(pkg.duration_days);
+  }
+  if (mode === 'custom' && (!Number.isInteger(snapSessionCount) || snapSessionCount <= 0
+      || !Number.isInteger(snapDurationDays) || snapDurationDays <= 0)) {
+    throw new PaymentError('INVALID_ENTITLEMENT', 'Custom renewal needs an explicit session count and duration in days.', 400);
+  }
 
   const settings = await requireActiveSettings(orgId, db);
   const totals = computeTotals(price, settings.gst_percent);
@@ -622,20 +673,29 @@ async function createRenewalOffer({
       `INSERT INTO payment_orders
          (id, organization_id, order_no, client_id, plan_id, plan_name, duration_months,
           base_amount, gst_percent, gst_amount, total_amount, upi_id, merchant_name,
-          status, expires_at, notes, created_by, kind)
+          status, expires_at, notes, created_by, kind,
+          entitlement_mode, package_id, session_count, duration_days,
+          sessions_per_week, currency)
        VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-               NOW() + ($14 || ' days')::interval, $15, $16, $17)
+               NOW() + ($14 || ' days')::interval, $15, $16, $17,
+               $18, $19, $20, $21, $22, $23)
        RETURNING ${ORDER_COLUMNS.replace(/o\./g, '')}`,
       [
         randomUUID(), orgId, orderNo, member.id, name, months,
         totals.base_amount, totals.gst_percent, totals.gst_amount, totals.total_amount,
         settings.upi_id, settings.merchant_name, ORDER_STATUS.CREATED, String(days),
         noteText, actor?.id || null, ORDER_KIND.RENEWAL,
+        mode, packageId || null, snapSessionCount, snapDurationDays,
+        snapSessionsPerWeek, String(currency || 'INR').toUpperCase(),
       ]
     );
     await audit(tx, {
       orgId, orderId: rows[0].id, action: 'ORDER_CREATED', from: null, to: ORDER_STATUS.CREATED,
-      detail: { order_no: orderNo, kind: ORDER_KIND.RENEWAL, months, total_amount: totals.total_amount, valid_days: days },
+      detail: {
+        order_no: orderNo, kind: ORDER_KIND.RENEWAL, months, total_amount: totals.total_amount,
+        valid_days: days, entitlement_mode: mode, package_id: packageId || null,
+        session_count: snapSessionCount, duration_days: snapDurationDays,
+      },
       actor,
     });
 
@@ -965,15 +1025,45 @@ async function approve({ orderId, orgId, actor }, db = pool) {
     }
 
     if (!isBalance) {
-      await sessionBalance.extendTerm(tx, {
-        orgId,
-        clientId: member.id,
-        months: order.duration_months,
-        sessionsPerWeek: member.sessions_per_week,
-        startDate: window.activated_from,
-        endDate: window.activated_to,
-        packageName: order.plan_name,
-      });
+      const authority = await ledger.authorityFor(tx, { orgId, clientId: member.id });
+      const useLedger = authority === 'ledger'
+        || ['catalogue', 'custom'].includes(order.entitlement_mode);
+      if (useLedger) {
+        const start = window.activated_from;
+        const end = window.activated_to;
+        await ledger.createEnrollmentTerm(tx, {
+          orgId,
+          clientId: member.id,
+          source: order.kind === ORDER_KIND.RENEWAL ? 'upi_renewal' : 'upi_membership',
+          idempotencyKey: `upi:${order.id}`,
+          packageName: order.plan_name,
+          packageId: order.package_id || order.plan_id || null,
+          catalogueMode: order.entitlement_mode === 'catalogue',
+          sessionCount: order.session_count ?? null,
+          durationDays: order.duration_days
+            || (start && end ? ledger.inclusiveDays(start, end) : null),
+          startDate: start,
+          endDate: end,
+          sessionsPerWeek: order.sessions_per_week ?? member.sessions_per_week ?? null,
+          durationMonths: order.duration_months,
+          baseAmount: order.base_amount,
+          discount: order.kind === ORDER_KIND.RENEWAL ? 0 : Math.max(Number(order.base_amount) - Number(order.total_amount), 0),
+          finalAmount: order.total_amount,
+          currency: order.currency || 'INR',
+          paymentOrderId: order.id,
+          createdBy: actor?.id || null,
+        });
+      } else {
+        await sessionBalance.extendTerm(tx, {
+          orgId,
+          clientId: member.id,
+          months: order.duration_months,
+          sessionsPerWeek: member.sessions_per_week,
+          startDate: window.activated_from,
+          endDate: window.activated_to,
+          packageName: order.plan_name,
+        });
+      }
     }
 
     // ── 4. Finance ledger ──
@@ -1315,6 +1405,7 @@ module.exports = {
   upsertSettings,
   audit,
   nextOrderNo,
+  resolvePackageSnapshot,
   createOrder,
   createBalanceOrder,
   createRenewalOffer,

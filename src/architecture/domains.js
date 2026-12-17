@@ -167,6 +167,9 @@ const DOMAINS = {
       'pt_packages', 'pt_plans', 'pt_client_subscriptions', 'pt_client_renewals',
       'holds_freezes', 'session_balance', 'session_balance_consumptions',
       'membership_actions', 'pt_payment_activations',
+      // The credit ledger (migration 311): policy, purchased terms and the
+      // append-only session ledger that replaces term-derived balances.
+      'pt_balance_policies', 'pt_terms', 'pt_session_ledger',
     ],
   },
 
@@ -315,6 +318,8 @@ const DOMAINS = {
       'automation_rules', 'notifications', 'notification_log', 'churn_risk_log',
       // Member ↔ studio conversation, one thread per client (migration 211).
       'client_messages',
+      // Durable transactional outbox for automation events (migration 311).
+      'automation_outbox',
     ],
   },
 
