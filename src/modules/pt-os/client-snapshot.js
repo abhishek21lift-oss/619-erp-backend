@@ -37,6 +37,16 @@ const num = (v) => {
 
 const day = (v) => (v ? dbDate(v) : null);
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** "2026-06-01" → "01 Jun 2026"; display copy must not leak ISO dates. */
+function displayDay(v) {
+  const iso = day(v);
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const [y, m, d] = iso.split('-');
+  return `${d} ${MONTHS[Number(m) - 1] || m} ${y}`;
+}
+
 /** Whole days from `from` to `to`, or null if either is unusable. */
 function daysBetween(from, to) {
   if (!from || !to) return null;
@@ -106,7 +116,7 @@ function buildAlerts({ client, lifestyle, weights, lastSession, today }) {
       push({
         id: 'pt_expiring', severity: daysLeft <= 7 ? 'critical' : 'warning',
         label: `PT expires in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`,
-        detail: `Ends ${day(client.pt_end_date)}`,
+        detail: `Ends ${displayDay(client.pt_end_date)}`,
         href: id ? `/pt-os/clients/${id}?renew=1` : null,
       });
     }
@@ -158,7 +168,7 @@ function buildAlerts({ client, lifestyle, weights, lastSession, today }) {
       push({
         id: 'weight_change', severity: 'info',
         label: `Weight ${delta < 0 ? 'down' : 'up'} ${Math.abs(delta)} kg`,
-        detail: `${prev.kg} → ${now.kg} kg since ${prev.on}`,
+        detail: `${prev.kg} → ${now.kg} kg since ${displayDay(prev.on)}`,
         href: id ? `/pt-os/clients/${id}/training/analytics` : null,
       });
     }
@@ -172,7 +182,7 @@ function buildAlerts({ client, lifestyle, weights, lastSession, today }) {
     push({
       id: 'stale_measurements', severity: 'warning',
       label: `No measurements in ${sinceWeighed} days`,
-      detail: `Last recorded ${lastWeighed}`,
+      detail: `Last recorded ${displayDay(lastWeighed)}`,
       href: id ? `/pt-os/assessment?client_id=${id}` : null,
     });
   } else if (lastWeighed === null) {
@@ -190,7 +200,7 @@ function buildAlerts({ client, lifestyle, weights, lastSession, today }) {
     const ago = daysBetween(lastSession.session_date, today);
     push({
       id: 'missed_workout', severity: 'warning', label: 'Missed last workout',
-      detail: [day(lastSession.session_date), ago != null && ago > 0 ? `${ago} days ago` : null]
+      detail: [displayDay(lastSession.session_date), ago != null && ago > 0 ? `${ago} days ago` : null]
         .filter(Boolean).join(' · '),
       href: id ? `/pt-os/clients/${id}/workout-log` : null,
     });
@@ -310,13 +320,13 @@ function buildCoach({ lifestyle, weights, goal, prs, alerts }) {
       out.push({
         id: 'plateau', tone: 'warn',
         text: `Progress toward the goal has slowed — ${Math.abs(Math.round(recent * 10) / 10)} kg this period against ${Math.abs(Math.round(before * 10) / 10)} kg before it.`,
-        because: `Weight log · last 3 readings to ${weights[0].on}`,
+        because: `Weight log · last 3 readings to ${displayDay(weights[0].on)}`,
       });
     } else if (movingWell) {
       out.push({
         id: 'on_track', tone: 'good',
         text: `On track: ${goal.pct}% of the way to ${goal.target_kg} kg.`,
-        because: `Weight log · last reading ${weights[0].on}`,
+        because: `Weight log · last reading ${displayDay(weights[0].on)}`,
       });
     }
   }
@@ -326,7 +336,7 @@ function buildCoach({ lifestyle, weights, goal, prs, alerts }) {
     out.push({
       id: 'strength', tone: 'good',
       text: `Heaviest set logged: ${top.exercise} ${top.weight_kg} kg${top.reps ? ` × ${top.reps}` : ''}.`,
-      because: `Workout log · ${top.achieved_on}`,
+      because: `Workout log · ${displayDay(top.achieved_on)}`,
     });
   }
 

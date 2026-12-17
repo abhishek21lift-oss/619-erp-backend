@@ -120,7 +120,7 @@ describe('alerts — only from a measurement that exists', () => {
     const a = alerts({ weights: [{ on: '2026-06-01', kg: 80 }] });
     const stale = a.find((x) => x.id === 'stale_measurements');
     expect(stale.label).toBe('No measurements in 60 days');
-    expect(stale.detail).toContain('2026-06-01');
+    expect(stale.detail).toContain('01 Jun 2026');
     // Recently measured is not an alert.
     expect(ids(alerts({ weights: [{ on: '2026-07-20', kg: 80 }] }))).not.toContain('stale_measurements');
   });

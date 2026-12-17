@@ -341,6 +341,21 @@ function buildBrief({
       percentile_2: num(strengthTest('test2').k11_percentile),
       max: STEP_MAX.strength,
     },
+    bp: {
+      score: hasV2Score ? num(assessment.bp_points) : null,
+      category: assessment.bp_category ?? null,
+      max: STEP_MAX.bp,
+    },
+    anthropometric: {
+      score: hasV2Score ? num(assessment.anthropometric_points) : null,
+      category: null,
+      max: STEP_MAX.anthropometric,
+    },
+    bodyComposition: {
+      score: hasV2Score ? num(assessment.body_composition_score) : null,
+      category: null,
+      max: STEP_MAX.bodyComposition,
+    },
     cardio: { score: hasV2Score ? num(assessment.cardio_score_computed ?? assessment.cardio_score) : null, category: assessment.cardio_category ?? null, vo2_max: num(assessment.vo2_max), max: STEP_MAX.cardio },
     endurance: { score: hasV2Score ? num(assessment.endurance_score_computed) : null, category: assessment.endurance_category ?? null, max: STEP_MAX.endurance },
     // The dashboard's "Flexibility" category is the 100-point framework's

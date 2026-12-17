@@ -38,6 +38,12 @@ const { latestParqMedical } = require('../progress/assessments.repo');
 
 const LATEST = 'assessment_date DESC NULLS LAST, created_at DESC';
 const LATEST_CHECKIN = 'week_start_date DESC NULLS LAST, created_at DESC';
+// Sessions and the last-session read belong to the active assignment, not the
+// whole client history: a session logged before the current block started is
+// not evidence for it.
+const ACTIVE_ASSIGNMENT_START = `(SELECT wa.start_date FROM workout_assignments wa
+            WHERE wa.client_id = $1 AND wa.status = 'active'
+            ORDER BY wa.start_date DESC LIMIT 1)`;
 const DEFAULT_WINDOW_WEEKS = 12;
 const DEFAULT_HISTORY = 12;
 const MAX_SETS = 2000;
@@ -146,11 +152,13 @@ async function loadClientSources(clientId, orgId, {
       const days = Math.max(1, Math.min(365, Number(sessionDays) || 28));
       add('sessions', `SELECT status, session_date FROM workout_sessions
           WHERE client_id = $1 AND session_date >= CURRENT_DATE - $2::int
+            AND session_date >= ${ACTIVE_ASSIGNMENT_START}
             AND status <> 'voided'
           ORDER BY session_date DESC`, [clientId, days]);
     } else {
       add('sessions', `SELECT status, session_date FROM workout_sessions
           WHERE client_id = $1 AND session_date >= CURRENT_DATE - ($2 * INTERVAL '1 week')
+            AND session_date >= ${ACTIVE_ASSIGNMENT_START}
             AND status <> 'voided'
           ORDER BY session_date DESC`, [clientId, weeks]);
     }
@@ -186,6 +194,7 @@ async function loadClientSources(clientId, orgId, {
            ORDER BY ws.session_date DESC LIMIT 60`);
     add('lastSession', `SELECT session_date, status FROM workout_sessions
            WHERE client_id = $1 AND session_date <= CURRENT_DATE
+             AND session_date >= ${ACTIVE_ASSIGNMENT_START}
              AND status <> 'voided'
            ORDER BY session_date DESC LIMIT 1`);
   } else if (clinical || assessment) {
