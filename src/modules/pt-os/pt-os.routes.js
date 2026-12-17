@@ -37,6 +37,8 @@ const { checkTrainingEligibility, screeningSummary, screeningGaps } = require('.
 const { parseClientPhoto, PhotoInputError } = require('../../lib/clientPhoto');
 const feedback = require('../session-feedback/feedback.service');
 const sessionBalance = require('./session-balance.service');
+const ptLedger = require('./pt-ledger.service');
+const { resolvePackageSnapshot } = require('../../lib/upiPayments');
 
 /**
  * Where a client found the studio.
@@ -599,18 +601,36 @@ router.post('/clients', auth, requireTrainer, validate(ptClientCreateSchema), wr
       await automation.memberCreated(req, { clientId: cid });
     }
 
-    const finalAmt = (base_amount || 0) - (discount || 0);
-
     // Trainer name: use value sent directly by frontend first, then fall back to DB lookup
     let resolvedTrainerName = reqTrainerName || null;
     if (!resolvedTrainerName && trainer_id) {
       resolvedTrainerName = (await trainerForOrg(pool, orgIdOf(req), trainer_id))?.name || null;
     }
 
+    // Catalogue packages (pt_packages) snapshot exact sessions/days/price.
+    let packageSnapshot = null;
+    if (pt_package_id) {
+      const { rows: [pkg] } = await pool.query(
+        `SELECT id, name, session_count, duration_days, price FROM pt_packages
+          WHERE id = $1 AND organization_id = $2 AND is_active = TRUE`,
+        [pt_package_id, orgIdOf(req)]
+      );
+      if (pkg) packageSnapshot = pkg;
+    }
+
+    const resolvedBase = base_amount != null
+      ? base_amount
+      : (packageSnapshot ? Number(packageSnapshot.price) : 0);
+    const finalAmt = resolvedBase - (discount || 0);
+
     // Resolve plan name / duration from the selected package when not sent directly
     let resolvedPackageType = package_type || null;
     let resolvedDurationMonths = duration_months || null;
-    if (pt_package_id && (!resolvedPackageType || !resolvedDurationMonths)) {
+    if (packageSnapshot) {
+      resolvedPackageType = resolvedPackageType || packageSnapshot.name;
+      resolvedDurationMonths = resolvedDurationMonths
+        || Math.max(1, Math.round(Number(packageSnapshot.duration_days) / 30));
+    } else if (pt_package_id && (!resolvedPackageType || !resolvedDurationMonths)) {
       const { rows: [plan] } = await pool.query(
         'SELECT name, duration_months FROM pt_plans WHERE id = $1', [pt_package_id]
       );
@@ -626,10 +646,13 @@ router.post('/clients', auth, requireTrainer, validate(ptClientCreateSchema), wr
     // pt_start_date to today for every new client, and the profile read that
     // date as "enrolled" and offered Renew to people who had never had a term
     // (see lib/ptTerm.js). joining_date above still records the sign-up day.
-    const creatingTerm = Boolean(pt_end_date) || Number(resolvedDurationMonths) > 0;
+    const creatingTerm = Boolean(pt_end_date) || Number(resolvedDurationMonths) > 0
+      || Boolean(packageSnapshot);
     const startDate = creatingTerm ? (pt_start_date || studioToday()) : (pt_start_date || null);
     let endDate = pt_end_date || null;
-    if (!endDate && resolvedDurationMonths && resolvedDurationMonths > 0) {
+    if (!endDate && packageSnapshot) {
+      endDate = addDaysToDate(startDate, Number(packageSnapshot.duration_days) - 1);
+    } else if (!endDate && resolvedDurationMonths && resolvedDurationMonths > 0) {
       // UTC-clamped month arithmetic, same as renewals (addMonthsIso):
       // local-tz setMonth() overflowed (Jan 31 + 1mo → Mar 3) and shifted a
       // day in IST, so the same input produced different end dates by route.
@@ -642,74 +665,102 @@ router.post('/clients', auth, requireTrainer, validate(ptClientCreateSchema), wr
     const termPromotes = Boolean(endDate) || finalAmt > 0 || Number(resolvedDurationMonths) > 0;
     const nextStatus = termPromotes ? (provisional ? 'pending' : 'active') : null;
 
-    const { rows } = await pool.query(`
-      UPDATE pt_clients SET
-        trainer_id        = COALESCE($2,  trainer_id),
-        trainer_name      = COALESCE($3,  trainer_name),
-        package_type      = COALESCE($4,  package_type),
-        base_amount       = COALESCE($5,  base_amount),
-        discount          = COALESCE($6,  discount),
-        final_amount      = COALESCE($7,  final_amount),
-        balance_amount    = GREATEST(COALESCE($7, final_amount) - paid_amount, 0),
-        monthly_pt_amount = COALESCE($8,  monthly_pt_amount),
-        pt_start_date     = COALESCE($9,  pt_start_date),
-        pt_end_date       = COALESCE($10, pt_end_date),
-        duration_months   = COALESCE($11, duration_months),
-        notes             = COALESCE($12, notes),
-        sessions_per_week = COALESCE($13, sessions_per_week),
-        -- Contact/identity fields used to be validated and then discarded on
-        -- this path (only the INSERT stored them): a corrected phone number
-        -- on an enrol-existing-client call 201'd into nothing.
-        mobile            = COALESCE($14, mobile),
-        email             = COALESCE($15, email),
-        gender            = COALESCE($16, gender),
-        dob               = COALESCE($17, dob),
-        whatsapp          = COALESCE($18, whatsapp),
-        emergency_contact = COALESCE($19, emergency_contact),
-        emergency_phone   = COALESCE($20, emergency_phone),
-        emergency_contact_relationship = COALESCE($21, emergency_contact_relationship),
-        address           = COALESCE($22, address),
-        client_source     = COALESCE($23, client_source),
-        -- Promote to 'active' only once the client is actually enrolled in a
-        -- package (has an end date, a charged amount, or a duration) AND their
-        -- screening is complete. A name-only add stays 'pending', and a
-        -- provisional enrolment stays 'pending' until maybeActivateClient
-        -- promotes it (see lib/screeningGate).
-        status = COALESCE($25, status),
-        updated_at = NOW()
-      WHERE id = $1 AND deleted_at IS NULL AND organization_id = $24
-      RETURNING *
-    `, [
-      cid,
-      trainer_id, resolvedTrainerName, resolvedPackageType,
-      base_amount, discount, finalAmt, monthly_pt_amount,
-      startDate, endDate, resolvedDurationMonths,
-      notes || null,
-      sessions_per_week ?? null,
-      mobile || null, email || null, gender || null, dob || null,
-      whatsapp || null, emergency_contact || null,
-      emergency_phone || null, emergency_contact_relationship || null,
-      address || null, client_source || null,
-      orgIdOf(req),
-      nextStatus,
-    ]);
-    // A client_id from the body that is not a live client of THIS studio
-    // updates nothing. 404, not 403: another studio's id must look exactly
-    // like one that does not exist.
+    const rows = await ptLedger.withTransaction(pool, async (tx) => {
+      const result = await tx.query(`
+        UPDATE pt_clients SET
+          trainer_id        = COALESCE($2,  trainer_id),
+          trainer_name      = COALESCE($3,  trainer_name),
+          package_type      = COALESCE($4,  package_type),
+          base_amount       = COALESCE($5,  base_amount),
+          discount          = COALESCE($6,  discount),
+          final_amount      = COALESCE($7,  final_amount),
+          balance_amount    = GREATEST(COALESCE($7, final_amount) - paid_amount, 0),
+          monthly_pt_amount = COALESCE($8,  monthly_pt_amount),
+          pt_start_date     = COALESCE($9,  pt_start_date),
+          pt_end_date       = COALESCE($10, pt_end_date),
+          duration_months   = COALESCE($11, duration_months),
+          notes             = COALESCE($12, notes),
+          sessions_per_week = COALESCE($13, sessions_per_week),
+          -- Contact/identity fields used to be validated and then discarded on
+          -- this path (only the INSERT stored them): a corrected phone number
+          -- on an enrol-existing-client call 201'd into nothing.
+          mobile            = COALESCE($14, mobile),
+          email             = COALESCE($15, email),
+          gender            = COALESCE($16, gender),
+          dob               = COALESCE($17, dob),
+          whatsapp          = COALESCE($18, whatsapp),
+          emergency_contact = COALESCE($19, emergency_contact),
+          emergency_phone   = COALESCE($20, emergency_phone),
+          emergency_contact_relationship = COALESCE($21, emergency_contact_relationship),
+          address           = COALESCE($22, address),
+          client_source     = COALESCE($23, client_source),
+          -- Promote to 'active' only once the client is actually enrolled in a
+          -- package (has an end date, a charged amount, or a duration) AND their
+          -- screening is complete. A name-only add stays 'pending', and a
+          -- provisional enrolment stays 'pending' until maybeActivateClient
+          -- promotes it (see lib/screeningGate).
+          status = COALESCE($25, status),
+          updated_at = NOW()
+        WHERE id = $1 AND deleted_at IS NULL AND organization_id = $24
+        RETURNING *
+      `, [
+        cid,
+        trainer_id, resolvedTrainerName, resolvedPackageType,
+        resolvedBase, discount, finalAmt, monthly_pt_amount,
+        startDate, endDate, resolvedDurationMonths,
+        notes || null,
+        sessions_per_week ?? null,
+        mobile || null, email || null, gender || null, dob || null,
+        whatsapp || null, emergency_contact || null,
+        emergency_phone || null, emergency_contact_relationship || null,
+        address || null, client_source || null,
+        orgIdOf(req),
+        nextStatus,
+      ]);
+      const updatedRows = result.rows;
+      // A client_id from the body that is not a live client of THIS studio
+      // updates nothing. 404, not 403: another studio's id must look exactly
+      // like one that does not exist.
+      if (!updatedRows.length) return updatedRows;
+
+      if (creatingTerm) {
+        const row = updatedRows[0];
+        const orgId = row.organization_id || orgIdOf(req);
+        const authority = await ptLedger.authorityFor(tx, { orgId, clientId: row.id });
+        if (authority === 'legacy') {
+          await sessionBalance.reconcileEnrollment(tx, {
+            orgId, clientId: row.id,
+            months: row.duration_months,
+            sessionsPerWeek: row.sessions_per_week,
+            startDate: row.pt_start_date,
+            endDate: row.pt_end_date,
+            packageName: row.package_type,
+          });
+        } else {
+          await ptLedger.createEnrollmentTerm(tx, {
+            orgId, clientId: row.id,
+            packageName: row.package_type || resolvedPackageType,
+            packageId: pt_package_id || null,
+            catalogueMode: Boolean(packageSnapshot),
+            sessionCount: packageSnapshot ? Number(packageSnapshot.session_count) : null,
+            durationDays: packageSnapshot ? Number(packageSnapshot.duration_days) : null,
+            startDate: row.pt_start_date || startDate,
+            endDate: row.pt_end_date || endDate,
+            sessionsPerWeek: row.sessions_per_week ?? sessions_per_week ?? null,
+            durationMonths: row.duration_months ?? resolvedDurationMonths ?? null,
+            baseAmount: resolvedBase,
+            discount: discount || 0,
+            finalAmount: finalAmt,
+            source: 'enrollment',
+            idempotencyKey: `enrollment:${row.id}`,
+            createdBy: req.user?.id ?? null,
+          });
+        }
+      }
+      return updatedRows;
+    });
     if (!rows.length) {
       return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
-    }
-
-    if (creatingTerm) {
-      await sessionBalance.reconcileEnrollment(pool, {
-        orgId: rows[0].organization_id || orgIdOf(req),
-        clientId: rows[0].id,
-        months: rows[0].duration_months,
-        sessionsPerWeek: rows[0].sessions_per_week,
-        startDate: rows[0].pt_start_date,
-        endDate: rows[0].pt_end_date,
-        packageName: rows[0].package_type,
-      });
     }
 
     await logActivity(req, 'client.create', 'pt_client', rows[0].id, rows[0]);
@@ -939,6 +990,31 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
     }
   }
 
+  // Catalogue/custom first-enrolment intent (D7). A catalogue package is
+  // resolved against this studio's active catalogue and snapshots its exact
+  // sessions, days and price; a custom enrolment may state an explicit
+  // session entitlement instead of deriving it from months × sessions/week.
+  let packageSnapshot = null;
+  if (body.pt_package_id) {
+    packageSnapshot = await resolvePackageSnapshot(orgIdOf(req), String(body.pt_package_id), pool);
+    if (!packageSnapshot) {
+      return res.status(400).json({ error: {
+        code: 'VALIDATION', field: 'pt_package_id',
+        message: 'Choose an active PT package from this studio.',
+      } });
+    }
+  }
+  let customSessionCount = null;
+  if (body.pt_session_count !== undefined && body.pt_session_count !== null && body.pt_session_count !== '') {
+    customSessionCount = Number(body.pt_session_count);
+    if (!Number.isInteger(customSessionCount) || customSessionCount < 1 || customSessionCount > 1000) {
+      return res.status(400).json({ error: {
+        code: 'VALIDATION', field: 'pt_session_count',
+        message: 'pt_session_count must be a whole number between 1 and 1000.',
+      } });
+    }
+  }
+
   if (body.sessions_per_week === '') body.sessions_per_week = null;
   if (body.sessions_per_week !== undefined && body.sessions_per_week !== null) {
     const days = Number(body.sessions_per_week);
@@ -998,7 +1074,8 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
     const exParams = [req.params.id];
     const exOrg = orgWhere(req, exParams);
     const { rows: existingRows } = await tx.query(
-      `SELECT final_amount, paid_amount,
+      `SELECT final_amount, paid_amount, package_type, duration_months, sessions_per_week,
+              organization_id,
               (SELECT COUNT(*) FROM pt_client_renewals r WHERE r.client_id = pt_clients.id)::int AS renewals,
               ${hasPtTermSql('pt_clients')} AS has_pt_term,
               to_char(pt_start_date, 'YYYY-MM-DD') AS start_date,
@@ -1022,6 +1099,62 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
         message: 'This client has renewed before. Change their current term with Renew PT.',
       } });
     }
+    // A ledger client's purchased term is an immutable snapshot. Editing its
+    // dates or session shape here used to update pt_clients while the ledger
+    // ignored the change (same idempotency key) — silently doing nothing.
+    // Unchanged form re-submissions are still allowed; real corrections go
+    // through POST /clients/:id/pt-ledger/terms/:termId/correct.
+    const submittedTermShape = ['pt_start_date', 'pt_end_date', 'duration_months', 'sessions_per_week', 'package_type']
+      .some((k) => body[k] !== undefined);
+    const submittedLedgerShape = submittedTermShape || body.pt_package_id !== undefined || body.pt_session_count !== undefined;
+    if (submittedLedgerShape) {
+      const ledgerOrg = existing.organization_id || orgIdOf(req);
+      const authority = await ptLedger.authorityFor(tx, { orgId: ledgerOrg, clientId: req.params.id });
+      if (authority === 'ledger') {
+        const term = await ptLedger.enrollmentTermForClient(tx, { orgId: ledgerOrg, clientId: req.params.id });
+        const currentShape = term ? {
+          pt_start_date: term.valid_from,
+          pt_end_date: term.valid_until,
+          duration_months: term.duration_months,
+          sessions_per_week: term.sessions_per_week,
+          package_type: term.package_name,
+        } : {
+          pt_start_date: existing.start_date,
+          pt_end_date: existing.end_date,
+          duration_months: existing.duration_months,
+          sessions_per_week: existing.sessions_per_week,
+          package_type: existing.package_type,
+        };
+        const changed = body.pt_package_id !== undefined || body.pt_session_count !== undefined
+          || Object.keys(currentShape).some((k) =>
+            body[k] !== undefined && !termValuesEqual(body[k], currentShape[k]));
+        if (changed) {
+          return refuse(409, { error: {
+            code: 'PT_TERM_IMMUTABLE',
+            message: 'This client\'s PT term lives in the session ledger. Use a ledger term correction to change its dates or session count.',
+          } });
+        }
+      }
+    }
+    // Catalogue snapshot: the package row owns the exact calendar window,
+    // price and package name — the form's numbers cannot widen the snapshot.
+    if (packageSnapshot) {
+      const pkgStart = body.pt_start_date
+        ? String(body.pt_start_date).slice(0, 10)
+        : (existing.start_date || studioToday());
+      const pkgDays = Number(packageSnapshot.duration_days);
+      const pkgPrice = Number(packageSnapshot.price);
+      const pkgDiscount = Number(body.discount ?? existing.discount ?? 0) || 0;
+      body.package_type = packageSnapshot.name;
+      body.pt_start_date = pkgStart;
+      body.pt_end_date = addDaysToDate(pkgStart, pkgDays - 1);
+      if (body.duration_months == null || body.duration_months === '') {
+        body.duration_months = existing.duration_months || Math.max(1, Math.round(pkgDays / 30));
+      }
+      body.base_amount = pkgPrice;
+      body.discount = pkgDiscount;
+      body.final_amount = Math.max(0, pkgPrice - pkgDiscount);
+    }
     const effStart = body.pt_start_date !== undefined ? body.pt_start_date && String(body.pt_start_date).slice(0, 10) : existing.start_date;
     const effEnd = body.pt_end_date !== undefined ? body.pt_end_date && String(body.pt_end_date).slice(0, 10) : existing.end_date;
     if (effStart && effEnd && effEnd < effStart) {
@@ -1033,6 +1166,7 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
     // client stays pending until a completed consent and a fully answered
     // PAR-Q exist (lib/screeningGate maybeActivateClient promotes them).
     const establishingTerm = body.pt_end_date != null || Number(body.duration_months) > 0
+      || Boolean(packageSnapshot) || customSessionCount !== null
       || (wantsFinalAmount && Number(body.final_amount) > 0);
     if (establishingTerm && !existing.has_pt_term) {
       const screening = await screeningSummary(req.params.id);
@@ -1172,17 +1306,43 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
     ));
     if (rows.length === 0) { rows = null; return refuse(404, { error: { code: 'NOT_FOUND', message: 'Client not found' } }); }
 
-    if (['pt_start_date', 'pt_end_date', 'duration_months', 'sessions_per_week']
-      .some((k) => req.body[k] !== undefined)) {
-      await sessionBalance.reconcileEnrollment(tx, {
-        orgId: rows[0].organization_id || orgIdOf(req),
-        clientId: rows[0].id,
-        months: rows[0].duration_months,
-        sessionsPerWeek: rows[0].sessions_per_week,
-        startDate: rows[0].pt_start_date,
-        endDate: rows[0].pt_end_date,
-        packageName: rows[0].package_type,
-      });
+    const termTouched = ['pt_start_date', 'pt_end_date', 'duration_months', 'sessions_per_week']
+      .some((k) => req.body[k] !== undefined)
+      || Boolean(packageSnapshot) || customSessionCount !== null;
+    const hasTermWindow = Boolean(rows[0].pt_start_date && rows[0].pt_end_date)
+      || Number(rows[0].duration_months) > 0;
+    if (termTouched && hasTermWindow) {
+      const orgId = rows[0].organization_id || orgIdOf(req);
+      const authority = await ptLedger.authorityFor(tx, { orgId, clientId: rows[0].id });
+      if (authority === 'legacy') {
+        await sessionBalance.reconcileEnrollment(tx, {
+          orgId, clientId: rows[0].id,
+          months: rows[0].duration_months,
+          sessionsPerWeek: rows[0].sessions_per_week,
+          startDate: rows[0].pt_start_date,
+          endDate: rows[0].pt_end_date,
+          packageName: rows[0].package_type,
+        });
+      } else if (rows[0].pt_start_date && rows[0].pt_end_date) {
+        await ptLedger.createEnrollmentTerm(tx, {
+          orgId, clientId: rows[0].id,
+          packageName: rows[0].package_type,
+          packageId: packageSnapshot ? packageSnapshot.id : null,
+          catalogueMode: Boolean(packageSnapshot),
+          sessionCount: packageSnapshot ? Number(packageSnapshot.session_count) : customSessionCount,
+          durationDays: packageSnapshot ? Number(packageSnapshot.duration_days) : null,
+          startDate: rows[0].pt_start_date,
+          endDate: rows[0].pt_end_date,
+          sessionsPerWeek: rows[0].sessions_per_week ?? null,
+          durationMonths: rows[0].duration_months ?? null,
+          baseAmount: Number(rows[0].base_amount) || 0,
+          discount: Number(rows[0].discount) || 0,
+          finalAmount: Number(rows[0].final_amount) || 0,
+          source: 'enrollment',
+          idempotencyKey: `enrollment:${rows[0].id}`,
+          createdBy: req.user?.id ?? null,
+        });
+      }
     }
 
     // Still pending with a term means the screening is not done — whether the
@@ -1309,6 +1469,215 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
       screening_block: screening.block,
     },
   });
+}));
+
+// ─── PT session ledger (migration 311) ──────────────────────
+// All SQL lives in pt-ledger.service; these adapters only scope, call and map
+// errors. The router-level auth + requireTrainer gate already covers them.
+
+const LEDGER_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ledgerIdemKey = (value) =>
+  (typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : `ui:${randomUUID()}`);
+const ledgerNote = (value) =>
+  (typeof value === 'string' && value.trim() ? value.trim().slice(0, 500) : null);
+
+router.get('/pt-ledger/policy', wrap(async (req, res) => {
+  const policy = await ptLedger.getPolicy(pool, orgIdOf(req));
+  res.json({ data: policy });
+}));
+
+router.put('/pt-ledger/policy', wrap(async (req, res) => {
+  try {
+    const policy = await ptLedger.withTransaction(pool, (tx) =>
+      ptLedger.upsertPolicy(tx, orgIdOf(req), req.body || {}));
+    await logActivity(req, 'pt_ledger.policy.update', 'pt_balance_policy', orgIdOf(req), policy);
+    res.json({ data: policy });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.get('/clients/:id/pt-ledger', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const orgId = orgIdOf(req);
+  const [overview, policy] = await Promise.all([
+    ptLedger.getLedgerOverview(pool, { orgId, clientId: req.params.id, limit: req.query.limit }),
+    ptLedger.getPolicy(pool, orgId),
+  ]);
+  res.json({ data: { ...overview, policy } });
+}));
+
+router.post('/clients/:id/pt-ledger/terms/:termId/correct', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const b = req.body || {};
+  const validUntil = b.valid_until === undefined || b.valid_until === null || b.valid_until === ''
+    ? null : String(b.valid_until);
+  if (validUntil !== null && !LEDGER_DATE_RE.test(validUntil)) {
+    return res.status(400).json({ error: { code: 'VALIDATION', message: 'valid_until must be YYYY-MM-DD.' } });
+  }
+  try {
+    const result = await ptLedger.withTransaction(pool, (tx) => ptLedger.correctTerm(tx, {
+      orgId: orgIdOf(req),
+      clientId: req.params.id,
+      termId: req.params.termId,
+      validUntil,
+      sessionDelta: b.session_delta === undefined || b.session_delta === null || b.session_delta === ''
+        ? null : Number(b.session_delta),
+      reason: b.reason,
+      idempotencyKey: ledgerIdemKey(b.idempotency_key),
+      actorId: req.user?.id ?? null,
+    }));
+    await logActivity(req, 'pt_ledger.term.correct', 'pt_term', req.params.termId, {
+      client_id: req.params.id, reason: ledgerNote(b.reason),
+      valid_until: validUntil, session_delta: b.session_delta ?? null,
+    });
+    res.json({ data: result });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.post('/clients/:id/pt-ledger/terms/:termId/pause', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  try {
+    const term = await ptLedger.withTransaction(pool, (tx) => ptLedger.pauseTerm(tx, {
+      orgId: orgIdOf(req), clientId: req.params.id, termId: req.params.termId,
+      actorId: req.user?.id ?? null,
+    }));
+    await logActivity(req, 'pt_ledger.term.pause', 'pt_term', req.params.termId, { client_id: req.params.id });
+    res.json({ data: term });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.post('/clients/:id/pt-ledger/terms/:termId/resume', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  try {
+    const term = await ptLedger.withTransaction(pool, (tx) => ptLedger.resumeTerm(tx, {
+      orgId: orgIdOf(req), clientId: req.params.id, termId: req.params.termId,
+      actorId: req.user?.id ?? null,
+    }));
+    await logActivity(req, 'pt_ledger.term.resume', 'pt_term', req.params.termId, { client_id: req.params.id });
+    res.json({ data: term });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.post('/clients/:id/pt-ledger/manual-credit', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const b = req.body || {};
+  const validUntil = b.valid_until === undefined || b.valid_until === null || b.valid_until === ''
+    ? null : String(b.valid_until);
+  if (validUntil !== null && !LEDGER_DATE_RE.test(validUntil)) {
+    return res.status(400).json({ error: { code: 'VALIDATION', message: 'valid_until must be YYYY-MM-DD.' } });
+  }
+  try {
+    const idempotencyKey = ledgerIdemKey(b.idempotency_key);
+    const entry = await ptLedger.withTransaction(pool, (tx) => ptLedger.grantManualCredit(tx, {
+      orgId: orgIdOf(req), clientId: req.params.id,
+      quantity: Number(b.quantity),
+      validUntil,
+      note: ledgerNote(b.note),
+      actorId: req.user?.id ?? null,
+      idempotencyKey,
+      sourceId: `manual:${idempotencyKey}`,
+    }));
+    if (!entry) {
+      return res.status(200).json({ data: null, duplicate: true });
+    }
+    await logActivity(req, 'pt_ledger.manual_credit.grant', 'pt_client', req.params.id, {
+      quantity: Number(b.quantity), valid_until: validUntil, note: ledgerNote(b.note),
+    });
+    res.status(201).json({ data: entry });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.post('/clients/:id/pt-ledger/manual-credit/use', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const b = req.body || {};
+  try {
+    const idempotencyKey = ledgerIdemKey(b.idempotency_key);
+    const entry = await ptLedger.withTransaction(pool, (tx) => ptLedger.useManualCredit(tx, {
+      orgId: orgIdOf(req), clientId: req.params.id,
+      quantity: b.quantity === undefined ? 1 : Number(b.quantity),
+      note: ledgerNote(b.note),
+      actorId: req.user?.id ?? null,
+      idempotencyKey,
+      sourceId: `manual:${idempotencyKey}`,
+    }));
+    if (!entry) return res.status(200).json({ data: null, duplicate: true });
+    await logActivity(req, 'pt_ledger.manual_credit.use', 'pt_client', req.params.id, {
+      quantity: Number(b.quantity ?? 1), note: ledgerNote(b.note),
+    });
+    res.status(201).json({ data: entry });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.post('/clients/:id/pt-ledger/adjust', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const b = req.body || {};
+  try {
+    const idempotencyKey = ledgerIdemKey(b.idempotency_key);
+    const entry = await ptLedger.withTransaction(pool, (tx) => ptLedger.adjustCredit(tx, {
+      orgId: orgIdOf(req), clientId: req.params.id,
+      termId: b.term_id || null,
+      quantity: Number(b.quantity),
+      note: ledgerNote(b.note),
+      actorId: req.user?.id ?? null,
+      idempotencyKey,
+    }));
+    if (!entry) return res.status(200).json({ data: null, duplicate: true });
+    await logActivity(req, 'pt_ledger.adjust', 'pt_client', req.params.id, {
+      term_id: b.term_id || null, quantity: Number(b.quantity), note: ledgerNote(b.note),
+    });
+    res.status(201).json({ data: entry });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
+}));
+
+router.post('/clients/:id/pt-ledger/reverse', wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const b = req.body || {};
+  try {
+    const result = await ptLedger.withTransaction(pool, (tx) => ptLedger.reverseLedgerEntry(tx, {
+      orgId: orgIdOf(req), clientId: req.params.id,
+      ledgerId: b.ledger_id,
+      reason: ledgerNote(b.reason),
+      actorId: req.user?.id ?? null,
+      idempotencyKey: b.idempotency_key ? ledgerIdemKey(b.idempotency_key) : null,
+    }));
+    if (result.reversed) {
+      await logActivity(req, 'pt_ledger.entry.reverse', 'pt_session_ledger', b.ledger_id, {
+        client_id: req.params.id, reason: ledgerNote(b.reason),
+      });
+    }
+    res.json({ data: result });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
 }));
 
 // ─── Client photo upload ────────────────────────────────────
@@ -1763,6 +2132,29 @@ function eligibilityError(blocked) {
 const CLIENT_STATUSES = ['pending', 'active', 'frozen', 'expired', 'inactive'];
 /** Fields that define a client's current term. */
 const TERM_FIELDS = ['pt_start_date', 'pt_end_date', 'duration_months', 'package_type', 'base_amount', 'discount', 'monthly_pt_amount', 'final_amount', 'paid_amount'];
+
+/** Normalise a form/DB term value so an unchanged re-submission compares equal. */
+function normalizeTermValue(v) {
+  if (v === undefined) return undefined;
+  if (v === null || v === '') return null;
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+  return s;
+}
+function termValuesEqual(a, b) {
+  return normalizeTermValue(a) === normalizeTermValue(b);
+}
+
+/** Map a LedgerError to the router's error shape; false when it is not one. */
+function sendLedgerError(res, err) {
+  if (!(err instanceof ptLedger.LedgerError)) return false;
+  const error = { code: err.code, message: err.message };
+  if (err.current_balance !== undefined) error.current_balance = err.current_balance;
+  if (err.reason !== undefined) error.reason = err.reason;
+  res.status(err.status || 400).json({ error });
+  return true;
+}
 const INDIAN_MOBILE_RE = /^[6-9]\d{9}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -1842,17 +2234,34 @@ router.post('/sessions', auth, wrap(async (req, res) => {
   // sharing one recurrence_id so they can be identified as a group later.
   const occurrences = recurring ? 4 : 1;
   const recurrenceId = recurring ? randomUUID() : null;
-  const created = [];
-  for (let i = 0; i < occurrences; i++) {
-    const occDate = i === 0 ? date : addDaysToDate(date, 7 * i);
-    const { rows } = await pool.query(
-      `INSERT INTO pt_sessions (client_id, trainer_id, title, session_date, start_time, end_time,
-         notes, created_by, duration_minutes, session_type, recurrence_id, organization_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
-      [cid, trainer_id, title || 'PT Session', occDate, start_time, computedEndTime, notes, req.user.id,
-       duration, session_type || '1-on-1', recurrenceId, orgIdOf(req)]
-    );
-    created.push(rows[0]);
+  let created;
+  try {
+    created = await ptLedger.withTransaction(pool, async (tx) => {
+      const list = [];
+      for (let i = 0; i < occurrences; i++) {
+        const occDate = i === 0 ? date : addDaysToDate(date, 7 * i);
+        const { rows } = await tx.query(
+          `INSERT INTO pt_sessions (client_id, trainer_id, title, session_date, start_time, end_time,
+             notes, created_by, duration_minutes, session_type, recurrence_id, organization_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+          [cid, trainer_id, title || 'PT Session', occDate, start_time, computedEndTime, notes, req.user.id,
+           duration, session_type || '1-on-1', recurrenceId, orgIdOf(req)]
+        );
+        list.push(rows[0]);
+        // D5: when the studio enables reservations, booking holds one credit
+        // and an exhausted client cannot be booked in the first place.
+        if (cid && rows[0]) {
+          await ptLedger.reserveForBooking(tx, {
+            orgId: orgIdOf(req), clientId: cid,
+            sourceType: 'pt_session', sourceId: rows[0].id,
+          });
+        }
+      }
+      return list;
+    });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
   }
   res.status(201).json({ data: occurrences === 1 ? created[0] : created, screening_warnings: screeningWarnings });
 }));
@@ -1916,6 +2325,10 @@ router.patch('/sessions/:id', auth, wrap(async (req, res) => {
   // from the row read above, not from the request alone: a PATCH that repeats
   // status='completed' is not a second completion.
   const completing = b.status === 'completed' && current.status !== 'completed';
+  const statusChanged = b.status !== undefined && b.status !== current.status;
+  const cancelling = statusChanged && (b.status === 'cancelled' || b.status === 'no_show');
+  const reinstating = statusChanged && b.status === 'scheduled'
+    && (current.status === 'cancelled' || current.status === 'no_show');
 
   if (b.start_time !== undefined || b.duration_minutes !== undefined) {
     const mergedStart = b.start_time ?? existingRows[0].start_time;
@@ -1931,27 +2344,76 @@ router.patch('/sessions/:id', auth, wrap(async (req, res) => {
   if (completing) sets.push('completed_at = COALESCE(completed_at, NOW())');
   params.push(scope.orgId);
 
-  const applyUpdate = async () => {
-    const result = await pool.query(
+  const applyUpdate = async (tx) => {
+    // Billable PT completion: check/deduct before the write so an exhausted
+    // ledger rejects with 409 and leaves the session and feedback untouched.
+    if (completing && current.client_id) {
+      const consumed = await ptLedger.consumeEvent(tx, {
+        orgId: scope.orgId,
+        clientId: current.client_id,
+        sourceType: 'pt_session',
+        sourceId: id,
+        actorId: req.user?.id ?? null,
+        allowReconsume: true,
+      });
+      if (!consumed || consumed.skipped) {
+        await sessionBalance.consumeSession(tx, {
+          orgId: scope.orgId,
+          clientId: current.client_id,
+          sourceType: 'pt_session',
+          sourceId: id,
+        });
+      }
+    } else if (cancelling) {
+      // D5: release a booking reservation on cancellation, or on a no-show
+      // unless the studio opted into charging no-shows.
+      let consumeNoShow = false;
+      if (b.status === 'no_show') {
+        const policy = await ptLedger.getPolicy(tx, scope.orgId);
+        consumeNoShow = Boolean(policy.no_show_consumption_enabled);
+      }
+      if (consumeNoShow && current.client_id) {
+        const consumed = await ptLedger.consumeEvent(tx, {
+          orgId: scope.orgId,
+          clientId: current.client_id,
+          sourceType: 'pt_session',
+          sourceId: id,
+          actorId: req.user?.id ?? null,
+          allowReconsume: true,
+        });
+        if (!consumed || consumed.skipped) {
+          await sessionBalance.consumeSession(tx, {
+            orgId: scope.orgId,
+            clientId: current.client_id,
+            sourceType: 'pt_session',
+            sourceId: id,
+          });
+        }
+      } else {
+        await ptLedger.releaseReservation(tx, {
+          orgId: scope.orgId, sourceType: 'pt_session', sourceId: id,
+        });
+      }
+    } else if (reinstating && current.client_id) {
+      await ptLedger.reserveForBooking(tx, {
+        orgId: scope.orgId, clientId: current.client_id,
+        sourceType: 'pt_session', sourceId: id,
+      });
+    }
+
+    const result = await tx.query(
       `UPDATE pt_sessions SET ${sets.join(', ')} WHERE id = $1 AND deleted_at IS NULL AND organization_id = $${params.length} RETURNING *`,
       params
     );
     const session = result.rows[0];
     if (!session || !completing) return result;
 
-    await sessionBalance.consumeSession(pool, {
-      orgId: scope.orgId,
-      clientId: session.client_id,
-      sourceType: 'pt_session',
-      sourceId: session.id,
-    });
-
     // The request and the client's notification share this transaction when
     // the tenant session is enforced (pool.withTenantSession pins one
     // connection). Both inserts are independently deduped — UNIQUE(session_id)
     // and the notification's ref_id check — so a retried completion cannot
     // leave a second request or notify the client twice.
-    const request = await feedback.createRequest(pool, {
+    const request = await feedback.createRequest(tx, {
       orgId: scope.orgId,
       sessionId: session.id,
       clientId: session.client_id,
@@ -1960,7 +2422,7 @@ router.patch('/sessions/:id', auth, wrap(async (req, res) => {
       sessionDate: session.session_date,
     });
     if (request) {
-      await feedback.notifyMemberOfRequest(pool, {
+      await feedback.notifyMemberOfRequest(tx, {
         clientId: session.client_id,
         orgId: scope.orgId,
         feedbackId: request.id,
@@ -1970,11 +2432,17 @@ router.patch('/sessions/:id', auth, wrap(async (req, res) => {
     return result;
   };
 
-  // …and a plain pg.Pool (the real-DB integration suites mock the pool module
-  // with one) has no scoped-session helper. Both inserts are independently
-  // deduped, so running them outside a shared transaction is still safe.
-  const runComplete = () => (pool.withTenantSession ? pool.withTenantSession(applyUpdate) : applyUpdate());
-  const { rows } = completing ? await runComplete() : await applyUpdate();
+  let rows;
+  if (statusChanged) {
+    try {
+      ({ rows } = await ptLedger.withTransaction(pool, applyUpdate));
+    } catch (err) {
+      if (sendLedgerError(res, err)) return;
+      throw err;
+    }
+  } else {
+    ({ rows } = await applyUpdate(pool));
+  }
   if (!rows[0]) return res.status(404).json({ error: 'Session not found' });
   if (completing) {
     await logActivity(req, 'session.complete', 'pt_session', rows[0].id, {
@@ -1984,6 +2452,34 @@ router.patch('/sessions/:id', auth, wrap(async (req, res) => {
     });
   }
   res.json({ data: rows[0] });
+}));
+
+// POST /sessions/:id/reverse-completion — undo a completed appointment.
+// Normal PATCH never moves a completed session; reversal is explicit, audited,
+// and compensates the ledger through reverseEvent (D4).
+router.post('/sessions/:id/reverse-completion', auth, wrap(async (req, res) => {
+  const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+    ? req.body.reason.trim().slice(0, 500) : null;
+  const scope = tenantScope(req);
+  try {
+    const result = await ptLedger.withTransaction(pool, (tx) => svc.reopenCompletedSession(tx, {
+      orgId: scope.orgId,
+      sessionId: req.params.id,
+      actorId: req.user?.id ?? null,
+      reason,
+    }));
+    if (result.notFound) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Session not found' } });
+    }
+    await logActivity(req, 'session.reverse_completion', 'pt_session', req.params.id, {
+      client_id: result.session?.client_id ?? null,
+      reason,
+    });
+    res.json({ data: result.session });
+  } catch (err) {
+    if (sendLedgerError(res, err)) return;
+    throw err;
+  }
 }));
 
 // ─── Payments ───────────────────────────────────────────────

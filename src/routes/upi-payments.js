@@ -113,6 +113,12 @@ const schemas = {
       // real sale.
       base_amount: strictNumber({ label: 'base_amount', min: 0, max: 10_000_000 }),
       notes: safeText(500),
+      // Custom/catalogue entitlement snapshot (migration 311). A resolved
+      // plan_id always overwrites these with the studio's stored package.
+      entitlement_mode: z.enum(['custom']).optional().nullable(),
+      session_count: z.coerce.number().int().min(1).max(1000).optional().nullable(),
+      duration_days: z.coerce.number().int().min(1).max(3650).optional().nullable(),
+      sessions_per_week: z.coerce.number().int().min(1).max(7).optional().nullable(),
     }),
   },
   // A trainer's renewal offer to one client. Bounds are re-checked in
@@ -125,6 +131,11 @@ const schemas = {
       package_name: safeText(120),
       note: safeText(500),
       valid_days: z.coerce.number().int().min(1).max(30).optional().nullable(),
+      package_id: z.string().max(64).optional().nullable(),
+      entitlement_mode: z.enum(['custom']).optional().nullable(),
+      session_count: z.coerce.number().int().min(1).max(1000).optional().nullable(),
+      duration_days: z.coerce.number().int().min(1).max(3650).optional().nullable(),
+      sessions_per_week: z.coerce.number().int().min(1).max(7).optional().nullable(),
     }),
   },
   renewalOfferQuery: {
@@ -388,12 +399,17 @@ router.post('/create', auth, validate(schemas.createOrder), wrap(async (req, res
     // member could POST a ₹1 base_amount for a ₹12,000 plan and the QR would
     // faithfully ask for ₹1. Ad-hoc packages (no plan_id) are staff-only for
     // the same reason.
+    const customSnapshot = req.body.entitlement_mode === 'custom' || req.body.session_count != null;
     let plan = {
       plan_id: req.body.plan_id || null,
       plan_name: req.body.plan_name,
       duration_months: req.body.duration_months,
       base_amount: req.body.base_amount,
       notes: req.body.notes,
+      entitlement_mode: customSnapshot ? 'custom' : null,
+      session_count: req.body.session_count ?? null,
+      duration_days: req.body.duration_days ?? null,
+      sessions_per_week: req.body.sessions_per_week ?? null,
     };
 
     if (plan.plan_id) {
@@ -414,10 +430,17 @@ router.post('/create', auth, validate(schemas.createOrder), wrap(async (req, res
         base_amount: Number(rows[0].price),
         // pt_packages is sold in days; an order is priced in whole months.
         duration_months: Math.max(1, Math.round(Number(rows[0].duration_days) / 30)),
+        package_id: rows[0].id,
+        duration_days: rows[0].duration_days,
+        entitlement_mode: 'catalogue',
       };
     } else if (req.user.role === 'member') {
       return res.status(403).json({
         error: { code: 'PLAN_REQUIRED', message: 'Choose a PT package to continue.' },
+      });
+    } else if (customSnapshot && (!plan.session_count || !plan.duration_days)) {
+      return res.status(400).json({
+        error: { code: 'INVALID_ENTITLEMENT', message: 'A custom package needs a session count and duration in days.' },
       });
     }
 
@@ -474,6 +497,9 @@ router.post('/renewal-offers', auth, requireTrainer, validate(schemas.renewalOff
     const { order, member, replaced, preview } = await upi.createRenewalOffer({
       orgId, clientId: b.client_id, durationMonths: b.duration_months, amount: b.amount,
       packageName: b.package_name, note: b.note, validDays: b.valid_days, actor: actorOf(req),
+      packageId: b.package_id || null, entitlementMode: b.entitlement_mode || null,
+      sessionCount: b.session_count ?? null, durationDays: b.duration_days ?? null,
+      sessionsPerWeek: b.sessions_per_week ?? null,
     });
 
     const memberUserId = await userIdForClient(member.id);

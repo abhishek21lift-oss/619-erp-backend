@@ -32,6 +32,11 @@ const mockRunAutoCheckout = jest.fn();
 jest.mock('../modules/attendance/auto-checkout', () => ({
   runAutoCheckout: (...a) => mockRunAutoCheckout(...a),
 }));
+const mockRunLedgerSweep = jest.fn();
+jest.mock('../modules/pt-os/pt-ledger.service', () => ({
+  runLedgerSweep: (...a) => mockRunLedgerSweep(...a),
+}));
+jest.mock('../db/pool', () => ({ query: jest.fn() }));
 jest.mock('../lib/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn() }));
 
 const mockUpsert = jest.fn();
@@ -52,6 +57,7 @@ beforeEach(() => {
   mockRunReminders.mockResolvedValue({ sent: 0, skipped: 0 });
   mockRunFeedbackReminders.mockResolvedValue({ scanned: 0, sent: 0, skipped: 0 });
   mockRunAutoCheckout.mockResolvedValue({ closed: 0, orgs: 0 });
+  mockRunLedgerSweep.mockResolvedValue({ activated: 0, expired: 0, outbox: { orgs: 0, dispatched: 0 } });
   delete process.env.AUTOMATION_SWEEP_CRON;
   delete process.env.AUTOMATION_RECOVERY_CRON;
   delete process.env.PT_TERM_EXPIRY_CRON;
@@ -170,9 +176,18 @@ describe('PT term expiry', () => {
     const out = await worker.processSweepJob({ name: 'term-expiry' });
     expect(mockExpire).toHaveBeenCalledTimes(1);
     expect(mockExpireAssignments).toHaveBeenCalledTimes(1);
+    expect(mockRunLedgerSweep).toHaveBeenCalledTimes(1);
     expect(out).toMatchObject({ expired: 2, assignmentsEnded: 4 });
     expect(mockRunSweep).not.toHaveBeenCalled();
     expect(mockRunRecovery).not.toHaveBeenCalled();
+  });
+
+  test('a ledger sweep failure does not stop term expiry', async () => {
+    mockExpire.mockResolvedValue({ expired: 1, paused: 0, clientIds: [] });
+    mockRunLedgerSweep.mockRejectedValue(new Error('ledger unavailable'));
+    const out = await worker.processSweepJob({ name: 'term-expiry' });
+    expect(mockExpire).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({ expired: 1, ledgerError: 'ledger unavailable' });
   });
 
   test('it runs hourly by default, so a missed run is repaired within the hour', async () => {

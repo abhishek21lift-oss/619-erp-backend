@@ -10,7 +10,6 @@
 const pool = require('../../db/pool');
 const { today: studioToday, dbDate } = require('../../lib/appTime');
 const { calc1RM } = require('../progress/fitness-scoring');
-const sessionBalance = require('./session-balance.service');
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -53,7 +52,10 @@ function weekdayOf(ymd) {
  *
  * @returns {Promise<{ session: object, resumed: boolean }>}
  */
-async function startSession({ orgId, userId, clientId, sessionDate, programName, workoutDay, notes, assignmentId }) {
+async function startSession({
+  orgId, userId, clientId, sessionDate, programName, workoutDay, notes, assignmentId,
+  ptSessionId = null, ptBillable = false,
+}) {
   const date = requestDate(sessionDate);
   if (date === undefined) throw new SessionStartError('session_date must be a date (YYYY-MM-DD).');
   const day = date || studioToday();
@@ -62,6 +64,20 @@ async function startSession({ orgId, userId, clientId, sessionDate, programName,
   try {
     await tx.query('BEGIN');
     await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`workout-session:${clientId}:${day}`]);
+
+    let linkedPt = null;
+    if (ptSessionId) {
+      const { rows: ptRows } = await tx.query(
+        `SELECT id FROM pt_sessions
+          WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND deleted_at IS NULL`,
+        [ptSessionId, clientId, orgId]
+      );
+      if (!ptRows[0]) {
+        throw new SessionStartError('That PT appointment is not this client\'s.', 404, 'PT_SESSION_NOT_FOUND');
+      }
+      linkedPt = ptRows[0].id;
+    }
+    const billable = Boolean(ptBillable || linkedPt);
 
     let linked = null;
     if (typeof assignmentId === 'string' && assignmentId) {
@@ -104,10 +120,13 @@ async function startSession({ orgId, userId, clientId, sessionDate, programName,
       `SELECT * FROM workout_sessions
         WHERE client_id = $1 AND organization_id = $2 AND session_date = $3::date
           AND status = 'in_progress'
-          AND (workout_assignment_id IS NOT DISTINCT FROM $4 OR $5::boolean)
-        ORDER BY (workout_assignment_id IS NOT DISTINCT FROM $4) DESC, created_at DESC
+          AND (
+            ($4::text IS NOT NULL AND pt_session_id = $4)
+            OR ($4::text IS NULL AND (workout_assignment_id IS NOT DISTINCT FROM $5 OR $6::boolean))
+          )
+        ORDER BY (workout_assignment_id IS NOT DISTINCT FROM $5) DESC, created_at DESC
         LIMIT 1`,
-      [clientId, orgId, day, linked, assignmentId === undefined]
+      [clientId, orgId, day, linkedPt, linked, assignmentId === undefined && !linkedPt]
     );
     if (open[0]) {
       await tx.query('COMMIT');
@@ -119,25 +138,101 @@ async function startSession({ orgId, userId, clientId, sessionDate, programName,
     const dayName = workoutDay || (linked ? weekdayOf(day) : null);
     const { rows } = await tx.query(
       `INSERT INTO workout_sessions (
-         client_id, trainer_id, workout_assignment_id, session_date, program_name, workout_day, notes, created_by, organization_id
+         client_id, trainer_id, workout_assignment_id, session_date, program_name, workout_day, notes, created_by, organization_id,
+         pt_session_id, pt_billable
        ) VALUES ($1, COALESCE(
            -- Who ran the session, not who is assigned to the client. A
            -- studio with more than one coach used to attribute every session
            -- to the client's default trainer.
            (SELECT trainer_id FROM users WHERE id = $7),
            (SELECT trainer_id FROM pt_clients WHERE id = $1 AND organization_id = $8)
-         ), $2, $3::date, $4, $5, $6, $7, $8)
+         ), $2, $3::date, $4, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
-      [clientId, linked, day, programName || null, dayName, notes || null, userId, orgId]
+      [clientId, linked, day, programName || null, dayName, notes || null, userId, orgId, linkedPt, billable]
     );
     await tx.query('COMMIT');
     return { session: rows[0], resumed: false };
   } catch (err) {
     await tx.query('ROLLBACK').catch(() => {});
+    if (err && err.code === '23505' && /pt_session/i.test(err.message || '')) {
+      throw new SessionStartError('That PT appointment is already linked to another workout.', 409, 'PT_SESSION_ALREADY_LINKED');
+    }
     throw err;
   } finally {
     tx.release();
   }
+}
+
+/** Validate a pt_session link supplied on a workout PATCH. */
+async function resolvePtLink(db, { orgId, clientId, ptSessionId }) {
+  if (!ptSessionId) return null;
+  const { rows } = await db.query(
+    `SELECT id FROM pt_sessions
+      WHERE id = $1 AND client_id = $2 AND organization_id = $3 AND deleted_at IS NULL`,
+    [ptSessionId, clientId, orgId]
+  );
+  if (!rows[0]) {
+    throw new SessionStartError('That PT appointment is not this client\'s.', 404, 'PT_SESSION_NOT_FOUND');
+  }
+  return rows[0].id;
+}
+
+/** Resolve and validate a pt_session link for an existing workout row. */
+async function resolvePtLinkForWorkout(db, { orgId, workoutSessionId, ptSessionId }) {
+  if (!ptSessionId) return null;
+  const { rows } = await db.query(
+    `SELECT client_id FROM workout_sessions WHERE id = $1 AND organization_id = $2`,
+    [workoutSessionId, orgId]
+  );
+  if (!rows[0]) throw new SessionStartError('Workout session not found.', 404, 'NOT_FOUND');
+  return resolvePtLink(db, { orgId, clientId: rows[0].client_id, ptSessionId });
+}
+
+/**
+ * Reverse the credit consumed by a completed trainer-led workout and put the
+ * log back in progress. A member workout or a non-billable log has nothing to
+ * reverse and is refused by the route layer.
+ */
+async function reopenCompletedStudioSession(db, { orgId, sessionId, actorId = null, reason = null }) {
+  const ledger = require('./pt-ledger.service');
+  const { rows } = await db.query(
+    `SELECT id, client_id, status, source, pt_session_id
+       FROM workout_sessions
+      WHERE id = $1 AND organization_id = $2
+      FOR UPDATE`,
+    [sessionId, orgId]
+  );
+  const session = rows[0];
+  if (!session) throw new SessionStartError('Workout session not found.', 404, 'NOT_FOUND');
+  if (session.source !== 'studio') {
+    throw new SessionStartError('Only a trainer-led workout can be reopened here.', 409, 'NOT_REVERSIBLE');
+  }
+  if (session.status !== 'completed') {
+    throw new SessionStartError('Only a completed workout can be reopened.', 409, 'NOT_COMPLETED');
+  }
+  const authority = await ledger.authorityFor(db, { orgId, clientId: session.client_id });
+  if (authority === 'ledger') {
+    const sourceType = session.pt_session_id ? 'pt_session' : 'workout_session';
+    const sourceId = session.pt_session_id || session.id;
+    try {
+      await ledger.reverseEvent(db, {
+        orgId, clientId: session.client_id, sourceType, sourceId,
+        reason: reason || 'Workout completion reopened', actorId,
+      });
+    } catch (err) {
+      if (!(err instanceof ledger.LedgerError) || !['NOT_FOUND', 'NOT_CONSUMED'].includes(err.code)) {
+        throw err;
+      }
+    }
+  }
+  const { rows: updated } = await db.query(
+    `UPDATE workout_sessions
+        SET status = 'in_progress', completed_at = NULL, updated_at = NOW()
+      WHERE id = $1 AND organization_id = $2 AND status = 'completed'
+      RETURNING *`,
+    [sessionId, orgId]
+  );
+  return updated[0] || null;
 }
 
 /**
@@ -173,12 +268,6 @@ async function closeStaleSessions(orgId = null, db = pool) {
   );
   const touched = new Map();
   for (const r of rows) {
-    await sessionBalance.consumeSession(db, {
-      orgId: r.organization_id,
-      clientId: r.client_id,
-      sourceType: 'workout_session',
-      sourceId: r.id,
-    });
     if (r.workout_assignment_id) touched.set(r.workout_assignment_id, r.organization_id);
   }
   for (const [assignmentId, org] of touched) await recomputeAssignmentProgress(assignmentId, org, db);
@@ -541,6 +630,7 @@ module.exports = {
   savePrescriptionSnapshot,
   abandonEmptyStaleSessions, getSessionState, ensureSessionWritable, SessionStartError,
   pendingMemberReviews, reviewMemberSession, memberSessionReviewState, voidSession,
+  resolvePtLink, resolvePtLinkForWorkout, reopenCompletedStudioSession,
   // exported for tests
   requestDate, weekdayOf,
 };

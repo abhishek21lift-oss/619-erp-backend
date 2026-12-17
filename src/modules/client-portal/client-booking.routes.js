@@ -12,6 +12,7 @@
 // because the UPDATE is the only write and it either succeeds or does not.
 
 const router = require('express').Router();
+const pool = require('../../db/pool');
 const { auth, requireClient } = require('../../middleware/auth');
 const { orgIdOf } = require('../../lib/tenant-db');
 const { checkTrainingEligibility } = require('../../lib/screeningGate');
@@ -21,6 +22,7 @@ const {
 const {
   trainerForClient, upcomingForClient, byIdForClient, insertSession, moveSession, cancelSession,
 } = require('./client-booking.repository');
+const ptLedger = require('../pt-os/pt-ledger.service');
 
 router.use(auth, requireClient);
 
@@ -61,6 +63,14 @@ const shape = (row, cutoffHours) => ({
   ...row,
   can_cancel: row.status === 'scheduled' && !withinCutoff(row.session_date, row.start_time, cutoffHours),
 });
+
+const ledgerRefusal = (res, err) => {
+  if (!(err instanceof ptLedger.LedgerError)) return false;
+  return bad(res, err.status || 409, err.code, err.message, {
+    ...(err.current_balance !== undefined ? { current_balance: err.current_balance } : {}),
+    ...(err.reason !== undefined ? { reason: err.reason } : {}),
+  });
+};
 
 // ─── Availability ───────────────────────────────────────────────────────────
 
@@ -114,22 +124,32 @@ router.post('/booking', wrap(async (req, res) => {
   }
 
   const endTime = toTime(toMinutes(start) + settings.slot_minutes);
+  const clientId = clientIdOf(req);
   try {
-    const booking = await insertSession({
-      clientId: clientIdOf(req),
-      trainerId,
-      date,
-      start,
-      end: endTime,
-      slotMinutes: settings.slot_minutes,
-      userId: req.user.id,
-      orgId,
+    const booking = await ptLedger.withTransaction(pool, async (tx) => {
+      const inserted = await insertSession({
+        clientId,
+        trainerId,
+        date,
+        start,
+        end: endTime,
+        slotMinutes: settings.slot_minutes,
+        userId: req.user.id,
+        orgId,
+      }, tx);
+      // D5: hold one credit while the slot is booked; the transaction rolls
+      // the insert back when the ledger has none to reserve.
+      await ptLedger.reserveForBooking(tx, {
+        orgId, clientId, sourceType: 'pt_session', sourceId: inserted.id,
+      });
+      return inserted;
     });
     return res.status(201).json({ data: booking });
   } catch (err) {
     if (err.code === '23505') {
       return bad(res, 409, 'SLOT_TAKEN', 'Someone took that time a moment ago. Pick another slot.');
     }
+    if (ledgerRefusal(res, err)) return undefined;
     throw err;
   }
 }));
@@ -207,7 +227,13 @@ router.delete('/booking/:id', wrap(async (req, res) => {
       'This session is too close to cancel. Message your trainer.');
   }
 
-  await cancelSession(current.id, clientIdOf(req), orgId);
+  const clientId = clientIdOf(req);
+  await ptLedger.withTransaction(pool, async (tx) => {
+    await cancelSession(current.id, clientId, orgId, tx);
+    await ptLedger.releaseReservation(tx, {
+      orgId, sourceType: 'pt_session', sourceId: current.id,
+    });
+  });
   res.json({ data: { id: current.id, status: 'cancelled' } });
 }));
 

@@ -36,6 +36,8 @@ const { runSessionReminders } = require('../modules/pt-os/session-reminders');
 const { runWorkoutReminders } = require('../modules/pt-os/workout-reminders');
 const { runFeedbackReminders } = require('../modules/session-feedback/feedback-reminders');
 const { runAutoCheckout } = require('../modules/attendance/auto-checkout');
+const { runLedgerSweep } = require('../modules/pt-os/pt-ledger.service');
+const pool = require('../db/pool');
 
 const SWEEP_JOB_ID = 'automation-daily-sweep';
 const RECOVERY_JOB_ID = 'automation-orphan-recovery';
@@ -123,11 +125,26 @@ async function processSweepJob(job) {
     // A programme can end before the client's PT term does. Same daily pass:
     // both are "this stopped being live", and one scheduler is enough.
     const assignmentsEnded = await expireEndedAssignments();
+    // Ledger terms activate/expire and the durable automation outbox drains
+    // on the same hourly pass. A ledger failure must not stop the legacy
+    // expiry above, so it is logged and reported alongside it.
+    let ledger = null;
+    let ledgerError = null;
+    try {
+      ledger = await runLedgerSweep(pool);
+      logger.info(
+        { activated: ledger?.activated, expired: ledger?.expired, outbox: ledger?.outbox },
+        'pt ledger sweep completed'
+      );
+    } catch (err) {
+      ledgerError = String(err.message || err).slice(0, 200);
+      logger.error({ err: ledgerError }, 'pt ledger sweep failed');
+    }
     logger.info(
       { expired: out.expired, paused: out.paused, assignmentsEnded },
       'pt term expiry completed'
     );
-    return { ...out, assignmentsEnded };
+    return { ...out, assignmentsEnded, ledger, ...(ledgerError ? { ledgerError } : {}) };
   }
   if (job.name === 'session-reminders') {
     const out = await runSessionReminders();
