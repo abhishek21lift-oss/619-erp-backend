@@ -451,6 +451,7 @@ async function expireEndedTerms({ today = studioToday() } = {}) {
         AND a.status = 'active'`
   );
   await sessionBalance.expireTermBalances(pool, { today });
+  await require('./pt-ledger.service').runTermSweep(pool, { today });
   return { expired: rows.length, paused, clientIds: rows.map((r) => r.id) };
 }
 
@@ -1370,10 +1371,56 @@ async function getTransformations(scope = {}) {
   });
 }
 
+/**
+ * Reopen a completed PT appointment: reverse its ledger consumption (when the
+ * client is ledger-authoritative) and return the appointment to scheduled.
+ */
+async function reopenCompletedSession(db, { orgId, sessionId, actorId = null, reason = null }) {
+  const ptLedger = require('./pt-ledger.service');
+  const { rows } = await db.query(
+    `SELECT id, client_id, status, trainer_id
+       FROM pt_sessions
+      WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL
+      FOR UPDATE`,
+    [sessionId, orgId]
+  );
+  const session = rows[0];
+  if (!session) return { notFound: true };
+  if (session.status !== 'completed') {
+    throw new ptLedger.LedgerError(
+      'INVALID_TRANSITION',
+      'Only a completed session can be reopened.',
+      409
+    );
+  }
+  const authority = await ptLedger.authorityFor(db, { orgId, clientId: session.client_id });
+  if (authority === 'ledger') {
+    try {
+      await ptLedger.reverseEvent(db, {
+        orgId, clientId: session.client_id, sourceType: 'pt_session', sourceId: sessionId,
+        reason: reason || 'Session completion reopened', actorId,
+      });
+    } catch (err) {
+      if (!(err instanceof ptLedger.LedgerError) || !['NOT_FOUND', 'NOT_CONSUMED'].includes(err.code)) {
+        throw err;
+      }
+    }
+  }
+  const { rows: updated } = await db.query(
+    `UPDATE pt_sessions
+        SET status = 'scheduled', completed_at = NULL, updated_at = NOW()
+      WHERE id = $1 AND organization_id = $2 AND status = 'completed' AND deleted_at IS NULL
+      RETURNING *`,
+    [sessionId, orgId]
+  );
+  return { session: updated[0] || null };
+}
+
 module.exports = {
   syncClientAssignments,
   expireEndedTerms,
   expireEndedAssignments,
+  reopenCompletedSession,
   getTodayRoster,
   getBalanceSheet,
   getActiveClients,

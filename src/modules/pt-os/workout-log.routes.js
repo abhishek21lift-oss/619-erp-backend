@@ -21,6 +21,7 @@ const { checkTrainingEligibility } = require('../../lib/screeningGate');
 const { tenantScope, orgIdOf } = require('../../lib/tenant-db');
 const feedback = require('../session-feedback/feedback.service');
 const sessionBalance = require('./session-balance.service');
+const ledger = require('./pt-ledger.service');
 // The canonical Today rule. This adapter serialises it; it does not
 // re-implement it — see pt-os.service.getTodayRoster.
 const svc = require('./pt-os.service');
@@ -36,6 +37,7 @@ const {
   exerciseProgress,
   savePrescriptionSnapshot, SessionStartError, pendingMemberReviews, reviewMemberSession,
   memberSessionReviewState, voidSession,
+  resolvePtLinkForWorkout, reopenCompletedStudioSession,
 } = require('./workout-log.service');
 
 // The studio trainer only. server.js mounts this router behind requireTrainer
@@ -72,6 +74,8 @@ const sessionCreateSchema = {
     program_name: z.string().max(255).optional().nullable(),
     workout_day: z.string().max(255).optional().nullable(),
     workout_assignment_id: z.string().optional().nullable(),
+    pt_session_id: z.string().optional().nullable(),
+    pt_billable: z.boolean().optional(),
     notes: z.string().max(2000).optional().nullable(),
   }),
 };
@@ -84,6 +88,8 @@ const sessionUpdateSchema = {
     notes: z.string().max(2000).optional().nullable(),
     duration_minutes: numOpt(),
     status: z.enum(['in_progress', 'completed']).optional(),
+    pt_session_id: z.string().optional().nullable(),
+    pt_billable: z.boolean().optional(),
   }),
 };
 
@@ -554,6 +560,8 @@ router.post('/workout-log/sessions', auth, requireTrainer, validate(sessionCreat
       workoutDay: b.workout_day,
       notes: b.notes,
       assignmentId: b.workout_assignment_id,
+      ptSessionId: b.pt_session_id || null,
+      ptBillable: b.pt_billable === true,
     });
   } catch (err) {
     if (err instanceof SessionStartError) {
@@ -619,7 +627,24 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
   const { id } = req.params;
   const b = req.body;
   if (await refuseIfLocked(req, res, id)) return;
-  const allowed = ['session_date', 'program_name', 'workout_day', 'notes', 'duration_minutes', 'status'];
+  const scope = tenantScope(req);
+  if (b.pt_session_id !== undefined && b.pt_session_id !== null) {
+    try {
+      b.pt_session_id = await resolvePtLinkForWorkout(pool, {
+        orgId: scope.orgId, workoutSessionId: id, ptSessionId: b.pt_session_id,
+      });
+    } catch (err) {
+      if (err instanceof SessionStartError) {
+        return res.status(err.status).json({ error: { code: err.code, message: err.message } });
+      }
+      throw err;
+    }
+    if (b.pt_billable === undefined) b.pt_billable = true;
+  }
+  const allowed = [
+    'session_date', 'program_name', 'workout_day', 'notes', 'duration_minutes', 'status',
+    'pt_session_id', 'pt_billable',
+  ];
   const sets = [];
   const params = [id];
   for (const key of allowed) {
@@ -630,7 +655,6 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
   // the moment the session actually ended is what duration is measured from.
   if (b.status === 'completed') sets.push('completed_at = COALESCE(completed_at, NOW())');
   sets.push('updated_at = NOW()');
-  const scope = tenantScope(req);
 
   // Completion is the one write that asks the client for feedback. The
   // previous state decides whether this is a real transition: a retried
@@ -647,26 +671,48 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
   let whereGuard = '';
   params.push(scope.orgId); whereGuard = ` AND organization_id = $${params.length}`;
 
-  const applyUpdate = async () => {
-    const result = await pool.query(
+  const applyUpdate = async (tx) => {
+    const result = await tx.query(
       `UPDATE workout_sessions SET ${sets.join(', ')} WHERE id = $1${whereGuard} RETURNING *`,
       params
     );
     const session = result.rows[0];
-    if (session && b.status === 'completed' && before && before.status !== 'completed') {
-      await sessionBalance.consumeSession(pool, {
-        orgId: scope.orgId,
-        clientId: session.client_id,
-        sourceType: 'workout_session',
-        sourceId: session.id,
+    // D4: only an explicitly trainer-confirmed studio workout consumes; a
+    // member self-log, general gym workout or stale auto-closed log never does.
+    // A linked studio appointment keeps its pt_session canonical identity so one
+    // event cannot be charged twice.
+    if (session && createsFeedback) {
+      const authority = await ledger.authorityFor(tx, {
+        orgId: scope.orgId, clientId: session.client_id,
       });
+      if (authority === 'ledger') {
+        if (session.pt_session_id || session.pt_billable) {
+          const sourceType = session.pt_session_id ? 'pt_session' : 'workout_session';
+          const sourceId = session.pt_session_id || session.id;
+          await ledger.consumeEvent(tx, {
+            orgId: scope.orgId,
+            clientId: session.client_id,
+            sourceType,
+            sourceId,
+            actorId: req.user?.id ?? null,
+            allowReconsume: true,
+          });
+        }
+      } else {
+        await sessionBalance.consumeSession(tx, {
+          orgId: scope.orgId,
+          clientId: session.client_id,
+          sourceType: 'workout_session',
+          sourceId: session.id,
+        });
+      }
     }
     if (!session || !createsFeedback) return result;
 
     // Same transaction when the tenant session is enforced, so the completion
     // and the client's prompt land together. The request is deduped by
     // UNIQUE(workout_session_id) and the notification by ref_id.
-    const request = await feedback.createWorkoutRequest(pool, {
+    const request = await feedback.createWorkoutRequest(tx, {
       orgId: scope.orgId,
       workoutSessionId: session.id,
       clientId: session.client_id,
@@ -675,7 +721,7 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
       sessionDate: session.session_date,
     });
     if (request) {
-      await feedback.notifyMemberOfRequest(pool, {
+      await feedback.notifyMemberOfRequest(tx, {
         clientId: session.client_id,
         orgId: scope.orgId,
         feedbackId: request.id,
@@ -685,17 +731,70 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
     return result;
   };
 
-  // A plain pg.Pool has no scoped-session helper; both inserts are
-  // independently deduped, so outside a transaction is still safe.
-  const result = createsFeedback && pool.withTenantSession
-    ? await pool.withTenantSession(applyUpdate)
-    : await applyUpdate();
+  let result;
+  try {
+    result = createsFeedback
+      ? await ledger.withTransaction(pool, applyUpdate)
+      : await applyUpdate(pool);
+  } catch (err) {
+    if (err && err.code === 'PT_SESSIONS_EXHAUSTED') {
+      return res.status(err.status || 409).json({
+        error: {
+          code: err.code,
+          message: err.message,
+          current_balance: err.current_balance,
+          reason: err.reason,
+        },
+      });
+    }
+    if (err && err.code === '23505' && /pt_session/i.test(err.message || '')) {
+      return res.status(409).json({
+        error: {
+          code: 'PT_SESSION_ALREADY_LINKED',
+          message: 'That PT appointment is already linked to another workout.',
+        },
+      });
+    }
+    throw err;
+  }
   const session = result.rows[0];
   if (!session) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
   if (b.status !== undefined && session.workout_assignment_id) {
     await recomputeAssignmentProgress(session.workout_assignment_id, scope.orgId);
   }
   res.json({ data: session });
+}));
+
+// POST /workout-log/sessions/:id/reverse-completion — undo a trainer-confirmed
+// completion and return the log to in_progress, reversing any ledger credit.
+router.post('/workout-log/sessions/:id/reverse-completion', auth, requireTrainer, wrap(async (req, res) => {
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length > 500) {
+    return res.status(400).json({ error: { code: 'REASON_TOO_LONG', message: 'Keep the reason to 500 characters.' } });
+  }
+  const scope = tenantScope(req);
+  try {
+    const session = await ledger.withTransaction(pool, (tx) => reopenCompletedStudioSession(tx, {
+      orgId: scope.orgId,
+      sessionId: req.params.id,
+      actorId: req.user?.id ?? null,
+      reason: reason || null,
+    }));
+    if (!session) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
+    await logActivity(req, 'workout_log.session.reverse_completion', 'workout_session', session.id, {
+      client_id: session.client_id,
+      reason: reason || null,
+    });
+    res.json({ data: session });
+  } catch (err) {
+    if (err instanceof SessionStartError) {
+      return res.status(err.status).json({ error: { code: err.code, message: err.message } });
+    }
+    if (err instanceof ledger.LedgerError) {
+      return res.status(err.status || 409).json({ error: { code: err.code, message: err.message } });
+    }
+    throw err;
+  }
 }));
 
 // DELETE /workout-log/sessions/:id

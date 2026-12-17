@@ -25,6 +25,7 @@ const { tenantScope } = require('../../lib/tenant-db');
 const automation = require('../automation/automation.triggers');
 const { hasPtTerm, termRecordCount } = require('../../lib/ptTerm');
 const sessionBalance = require('./session-balance.service');
+const ledger = require('./pt-ledger.service');
 const logger = require('../../lib/logger');
 const { syncClientAssignments } = require('./pt-os.service');
 
@@ -138,15 +139,6 @@ async function renewClient(req, clientId, d) {
     updated = rows[0];
 
     const packageName = d.package_type || client.package_type;
-    await sessionBalance.extendTerm(tx, {
-      orgId,
-      clientId,
-      months: d.duration_months,
-      sessionsPerWeek: client.sessions_per_week,
-      startDate: d.pt_start_date,
-      endDate: ptEndDate,
-      packageName,
-    });
     await tx.query(`
       INSERT INTO pt_client_renewals
         (client_id, client_name, trainer_name, old_package, new_package,
@@ -154,10 +146,49 @@ async function renewClient(req, clientId, d) {
          base_amount, discount, final_amount, paid_amount, balance_amount, notes,
          organization_id)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+      RETURNING id
     `, [clientId, client.name, client.trainer_name, client.package_type, packageName,
         client.pt_end_date, d.pt_start_date, ptEndDate, d.duration_months,
         baseAmt, disc, finalAmt, paidNow, Math.max(finalAmt - paidNow, 0),
         d.notes || null, client.organization_id]);
+    const renewalId = (await tx.query(
+      `SELECT id FROM pt_client_renewals
+        WHERE client_id = $1 AND new_start_date = $2 AND duration_months = $3 AND final_amount = $4
+        ORDER BY renewed_at DESC LIMIT 1`,
+      [clientId, d.pt_start_date, d.duration_months, finalAmt]
+    )).rows?.[0]?.id || `fallback:${clientId}:${d.pt_start_date}:${d.duration_months}`;
+
+    const authority = await ledger.authorityFor(tx, { orgId, clientId });
+    if (authority === 'legacy') {
+      await sessionBalance.extendTerm(tx, {
+        orgId,
+        clientId,
+        months: d.duration_months,
+        sessionsPerWeek: client.sessions_per_week,
+        startDate: d.pt_start_date,
+        endDate: ptEndDate,
+        packageName,
+      });
+    } else {
+      await ledger.createEnrollmentTerm(tx, {
+        orgId,
+        clientId,
+        source: 'renewal',
+        idempotencyKey: `renewal:${renewalId}`,
+        packageName,
+        sessionCount: null,
+        durationDays: ledger.inclusiveDays(d.pt_start_date, ptEndDate),
+        startDate: d.pt_start_date,
+        endDate: ptEndDate,
+        sessionsPerWeek: client.sessions_per_week ?? null,
+        durationMonths: d.duration_months,
+        baseAmount: baseAmt,
+        discount: disc,
+        finalAmount: finalAmt,
+        currency: 'INR',
+        createdBy: req.user?.id ?? null,
+      });
+    }
 
     // Canonical term history used by the profile page.
     await tx.query(`

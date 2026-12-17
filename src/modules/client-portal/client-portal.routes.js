@@ -498,6 +498,13 @@ router.get('/session-balance', wrap(async (req, res) => {
   res.json({ data: await training.mySessionBalance(clientId, orgId) });
 }));
 
+// GET /api/me/pt-ledger — the member's own session ledger balance + history
+router.get('/pt-ledger', wrap(async (req, res) => {
+  const { clientId, orgId } = selfOf(req);
+  if (!clientId) return res.status(403).json({ error: { code: 'NO_CLIENT', message: 'This account is not linked to a client.' } });
+  res.json({ data: await training.myLedgerOverview(clientId, orgId) });
+}));
+
 // GET /api/me/checkins — recent weekly check-ins, and which week is "this week"
 router.get('/checkins', wrap(async (req, res) => {
   const { clientId, orgId } = selfOf(req);
