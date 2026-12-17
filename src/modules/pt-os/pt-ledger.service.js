@@ -271,7 +271,7 @@ async function postGrant(db, term, { activatedBy = null } = {}) {
   return Boolean(rowsOf({ rows })[0]);
 }
 
-async function applyCarryForward(db, term, policy, { actingAs = null, today = studioToday() } = {}) {
+async function applyCarryForward(db, term, policy, { actingAs = null } = {}) {
   if (!term || !RENEWAL_SOURCES.has(term.source)) return 0;
   const mode = policy?.carry_forward_mode || 'none';
   if (mode === 'none') return 0;
@@ -374,7 +374,7 @@ async function createTerm(db, args) {
 
   const validFromIso = toIsoDate(validFrom);
   const validUntilIso = toIsoDate(validUntil);
-  let requestedStart = validFromIso || today;
+  const requestedStart = validFromIso || today;
   let duration = Number.isInteger(Number(durationDays)) && Number(durationDays) > 0
     ? Number(durationDays) : null;
   if (!duration && validUntilIso) duration = inclusiveDays(requestedStart, validUntilIso);
@@ -1042,7 +1042,7 @@ async function reverseLedgerEntry(db, {
 }
 
 // ── Pause / resume ──────────────────────────────────────────────────────────
-async function pauseTerm(db, { orgId, clientId, termId, actorId = null }) {
+async function pauseTerm(db, { orgId, clientId, termId }) {
   const rows = await queryRows(db,
     `UPDATE pt_terms SET status = 'paused', paused_at = COALESCE(paused_at, NOW()), updated_at = NOW()
       WHERE id = $1 AND organization_id = $2 AND client_id = $3 AND status = 'active'
@@ -1057,7 +1057,7 @@ async function pauseTerm(db, { orgId, clientId, termId, actorId = null }) {
   return term;
 }
 
-async function resumeTerm(db, { orgId, clientId, termId, today = studioToday(), actorId = null }) {
+async function resumeTerm(db, { orgId, clientId, termId, today = studioToday() }) {
   const foundRows = await queryRows(db,
     `SELECT * FROM pt_terms WHERE id = $1 AND organization_id = $2 AND client_id = $3`,
     [termId, orgId, clientId]

@@ -999,7 +999,7 @@ router.patch('/clients/:id', auth, requireTrainer, wrap(async (req, res) => {
     if (!packageSnapshot) {
       return res.status(400).json({ error: {
         code: 'VALIDATION', field: 'pt_package_id',
-        message: 'Select an active PT package from this studio.',
+        message: 'Choose an active PT package from this studio.',
       } });
     }
   }

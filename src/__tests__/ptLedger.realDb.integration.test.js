@@ -136,7 +136,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('A: catalogue enrolment grants exactly the snapshot and is idempotent', async () => {
     const c = await newClient();
-    const first = await tx((db) => createTerm(c, {
+    const first = await tx((_db) => createTerm(c, {
       packageId: 'pkg-36-90', sessionCount: 36, durationDays: 90,
       startDate: today, endDate: addDays(today, 89),
     }));
@@ -157,7 +157,7 @@ describeIf('PT session ledger, against a real database', () => {
 
     // Retrying enrolment/approval/activation must not add a second grant.
     for (let i = 0; i < 5; i += 1) {
-      const retry = await tx((db) => createTerm(c, {
+      const retry = await tx((_db) => createTerm(c, {
         sessionCount: 36, durationDays: 90, startDate: today, endDate: addDays(today, 89),
       }));
       expect(retry.duplicate).toBe(true);
@@ -168,7 +168,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('B/C/D: one eligible completion deducts once; retries and the linked workout do not', async () => {
     const c = await newClient();
-    await tx((db) => createTerm(c, { sessionCount: 36, durationDays: 90 }));
+    await tx((_db) => createTerm(c, { sessionCount: 36, durationDays: 90 }));
 
     const done = await tx((db) => svc.consumeEvent(db, {
       orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `sess-${c}`, today,
@@ -192,7 +192,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('E: reversing a completion restores the credit once with a reversal entry', async () => {
     const c = await newClient();
-    await tx((db) => createTerm(c, { sessionCount: 36, durationDays: 90 }));
+    await tx((_db) => createTerm(c, { sessionCount: 36, durationDays: 90 }));
     await tx((db) => svc.consumeEvent(db, {
       orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `rev-${c}`, today,
     }));
@@ -234,9 +234,9 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('F: overlapping enrolments are rejected atomically, including concurrently', async () => {
     const c = await newClient();
-    await tx((db) => createTerm(c, { sessionCount: 10, durationDays: 30 }));
+    await tx((_db) => createTerm(c, { sessionCount: 10, durationDays: 30 }));
 
-    await expect(tx((db) => createTerm(c, {
+    await expect(tx((_db) => createTerm(c, {
       sessionCount: 10, durationDays: 10, idempotencyKey: `overlap:${c}`,
       startDate: today, endDate: addDays(today, 9),
     }))).rejects.toMatchObject({ code: 'PT_TERM_OVERLAP', status: 409 });
@@ -244,11 +244,11 @@ describeIf('PT session ledger, against a real database', () => {
 
     const c2 = await newClient();
     const results = await Promise.allSettled([
-      tx((db) => createTerm(c2, {
+      tx((_db) => createTerm(c2, {
         sessionCount: 5, durationDays: 10, idempotencyKey: `race-a:${c2}`,
         startDate: today, endDate: addDays(today, 9),
       })),
-      tx((db) => createTerm(c2, {
+      tx((_db) => createTerm(c2, {
         sessionCount: 5, durationDays: 10, idempotencyKey: `race-b:${c2}`,
         startDate: today, endDate: addDays(today, 9),
       })),
@@ -270,13 +270,13 @@ describeIf('PT session ledger, against a real database', () => {
     await tx((db) => svc.upsertPolicy(db, ORG, {
       carry_forward_mode: 'capped', carry_forward_cap_sessions: 5,
     }));
-    const old = await tx((db) => createTerm(c, { sessionCount: 10, durationDays: 30 }));
+    const old = await tx((_db) => createTerm(c, { sessionCount: 10, durationDays: 30 }));
     expect(old.created).toBe(true);
     await tx((db) => svc.consumeEvent(db, { orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `old-${c}`, today }));
     await tx((db) => svc.consumeEvent(db, { orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `old2-${c}`, today }));
     expect(await svc.termBalance(pool, { orgId: ORG, clientId: c, termId: old.term.id })).toBe(8);
 
-    const renewal = await tx((db) => createTerm(c, {
+    const renewal = await tx((_db) => createTerm(c, {
       source: 'renewal', sessionCount: 12, durationDays: 10, startDate: today,
       endDate: addDays(today, 9), idempotencyKey: `renewal:${c}`,
     }));
@@ -320,7 +320,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('I: two simultaneous completions cannot consume the last available session', async () => {
     const c = await newClient();
-    await tx((db) => createTerm(c, { sessionCount: 1, durationDays: 10 }));
+    await tx((_db) => createTerm(c, { sessionCount: 1, durationDays: 10 }));
     const results = await Promise.allSettled([
       tx((db) => svc.consumeEvent(db, { orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `race1-${c}`, today })),
       tx((db) => svc.consumeEvent(db, { orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `race2-${c}`, today })),
@@ -338,7 +338,7 @@ describeIf('PT session ledger, against a real database', () => {
 
     // Concurrent duplicate completion of the same source deducts once, best effort.
     const c2 = await newClient();
-    await tx((db) => createTerm(c2, { sessionCount: 5, durationDays: 10 }));
+    await tx((_db) => createTerm(c2, { sessionCount: 5, durationDays: 10 }));
     const dupes = await Promise.all(Array.from({ length: 5 }, () => tx((db) => svc.consumeEvent(db, {
       orgId: ORG, clientId: c2, sourceType: 'pt_session', sourceId: `dupe-${c2}`, today,
     }))));
@@ -349,7 +349,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('H: manual credits are a separate bucket and are never auto-consumed', async () => {
     const c = await newClient();
-    const created = await tx((db) => createTerm(c, { sessionCount: 2, durationDays: 30 }));
+    const created = await tx((_db) => createTerm(c, { sessionCount: 2, durationDays: 30 }));
     await tx((db) => svc.grantManualCredit(db, {
       orgId: ORG, clientId: c, quantity: 3, validUntil: addDays(today, 30),
       idempotencyKey: `manual:${c}`, note: 'Goodwill', actorId: 'trainer-1',
@@ -384,7 +384,7 @@ describeIf('PT session ledger, against a real database', () => {
   it('expiry closes ended terms without grants; grace period is distinct and configurable', async () => {
     const c = await newClient();
     const oldStart = addDays(today, -20);
-    const old = await tx((db) => createTerm(c, {
+    const old = await tx((_db) => createTerm(c, {
       sessionCount: 2, durationDays: 10, startDate: oldStart, endDate: addDays(oldStart, 9),
     }));
     expect(old.term.status).toBe('expired'); // historical window: no grant
@@ -394,7 +394,7 @@ describeIf('PT session ledger, against a real database', () => {
     const start = today;
     const end = addDays(start, 4);
     await tx((db) => svc.upsertPolicy(db, ORG, { grace_period_days: 3 }));
-    const active = await tx((db) => createTerm(c2, {
+    const active = await tx((_db) => createTerm(c2, {
       sessionCount: 1, durationDays: 5, startDate: start, endDate: end,
     }));
     expect(active.term.status).toBe('active');
@@ -415,7 +415,7 @@ describeIf('PT session ledger, against a real database', () => {
     // Without grace, the same expired term is not eligible.
     const c3 = await newClient();
     await tx((db) => db.query('DELETE FROM pt_balance_policies WHERE organization_id = $1', [ORG]));
-    const noGrace = await tx((db) => createTerm(c3, {
+    const noGrace = await tx((_db) => createTerm(c3, {
       sessionCount: 1, durationDays: 5, startDate: start, endDate: end,
     }));
     await tx((db) => svc.expireEndedTerms(db, { orgId: ORG, today: afterEnd }));
@@ -429,7 +429,7 @@ describeIf('PT session ledger, against a real database', () => {
   it('pause/resume extends validity only when the policy allows it and preserves snapshot immutability', async () => {
     const c = await newClient();
     await tx((db) => svc.upsertPolicy(db, ORG, { pause_extends_validity: true }));
-    const created = await tx((db) => createTerm(c, { sessionCount: 4, durationDays: 10 }));
+    const created = await tx((_db) => createTerm(c, { sessionCount: 4, durationDays: 10 }));
     const t0 = await term(created.term.id);
     const paused = await tx((db) => svc.pauseTerm(db, {
       orgId: ORG, clientId: c, termId: created.term.id, actorId: 'trainer-1',
@@ -476,7 +476,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('J: a service call scoped to another studio cannot read or change this client', async () => {
     const c = await newClient();
-    await tx((db) => createTerm(c, { sessionCount: 3, durationDays: 30 }));
+    await tx((_db) => createTerm(c, { sessionCount: 3, durationDays: 30 }));
     const other = await newClient(ORG_OTHER);
     const out = await tx((db) => svc.consumeEvent(db, {
       orgId: ORG_OTHER, clientId: c, sourceType: 'pt_session', sourceId: `cross-${c}`, today,
@@ -495,7 +495,7 @@ describeIf('PT session ledger, against a real database', () => {
   it('reservation lifecycle: reserve holds credit, release frees it, completion converts once', async () => {
     await tx((db) => svc.upsertPolicy(db, ORG, { booking_reservations_enabled: true }));
     const c = await newClient();
-    const created = await tx((db) => createTerm(c, { sessionCount: 1, durationDays: 10 }));
+    const created = await tx((_db) => createTerm(c, { sessionCount: 1, durationDays: 10 }));
 
     const r1 = await tx((db) => svc.reserveForBooking(db, {
       orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `hold-${c}`, today,
@@ -586,7 +586,7 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('reversing with the wrong source identity is refused, not applied to another event', async () => {
     const c = await newClient();
-    await tx((db) => createTerm(c, { sessionCount: 3, durationDays: 30 }));
+    await tx((_db) => createTerm(c, { sessionCount: 3, durationDays: 30 }));
     await tx((db) => svc.consumeEvent(db, {
       orgId: ORG, clientId: c, sourceType: 'pt_session', sourceId: `src-${c}`, today,
     }));
@@ -599,8 +599,8 @@ describeIf('PT session ledger, against a real database', () => {
   it('pause/resume extension that would overlap a scheduled term is rejected and rolled back', async () => {
     await tx((db) => svc.upsertPolicy(db, ORG, { pause_extends_validity: true }));
     const c = await newClient();
-    const current = await tx((db) => createTerm(c, { sessionCount: 5, durationDays: 10 }));
-    const renewal = await tx((db) => createTerm(c, {
+    const current = await tx((_db) => createTerm(c, { sessionCount: 5, durationDays: 10 }));
+    const renewal = await tx((_db) => createTerm(c, {
       source: 'renewal', sessionCount: 5, durationDays: 5, idempotencyKey: `pause-renewal:${c}`,
     }));
     expect(renewal.term.status).toBe('scheduled');
@@ -621,11 +621,11 @@ describeIf('PT session ledger, against a real database', () => {
 
   it('historical overlapping expired terms are preserved and reported without blocking a new term', async () => {
     const c = await newClient();
-    const first = await tx((db) => createTerm(c, {
+    const first = await tx((_db) => createTerm(c, {
       sessionCount: 10, durationDays: 20, startDate: addDays(today, -40),
       endDate: addDays(today, -21), idempotencyKey: `hist-a:${c}`,
     }));
-    const second = await tx((db) => createTerm(c, {
+    const second = await tx((_db) => createTerm(c, {
       sessionCount: 8, durationDays: 20, startDate: addDays(today, -35),
       endDate: addDays(today, -16), idempotencyKey: `hist-b:${c}`,
     }));
@@ -633,7 +633,7 @@ describeIf('PT session ledger, against a real database', () => {
     expect(second.term.status).toBe('expired');
     expect(await ledgerRows(c)).toHaveLength(0);
 
-    const active = await tx((db) => createTerm(c, { sessionCount: 4, durationDays: 10 }));
+    const active = await tx((_db) => createTerm(c, { sessionCount: 4, durationDays: 10 }));
     expect(active.term.status).toBe('active');
 
     const { rows } = await pool.query(
