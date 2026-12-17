@@ -31,6 +31,7 @@ const { aiLimiter } = require('../../middleware/aiRateLimit');
 const { logActivity } = require('../../lib/activityLog');
 const { recordPtPayment } = require('../../lib/ptPayments');
 const { renewClient, addMonthsIso } = require('./renewal.service');
+const termExtension = require('./term-extension.service');
 const { genReceiptNo } = require('../../db/receipts');
 const { checkTrainingEligibility, screeningSummary, screeningGaps } = require('../../lib/screeningGate');
 const { parseClientPhoto, PhotoInputError } = require('../../lib/clientPhoto');
@@ -1398,6 +1399,74 @@ router.get('/clients/:id/subscriptions', auth, wrap(async (req, res) => {
     ORDER BY start_date ASC NULLS LAST, created_at ASC
   `, [req.params.id]);
   res.json({ data: rows, total: rows.length });
+}));
+
+// ─── PT term extensions (studio closure / manual) ───────────
+// A term is a window. Closing the studio for 15 days removes days in which
+// the term's sessions could be used, so the window moves later by the days
+// the closure overlapped it. Sessions are never added — the grant stays.
+const ptExtensionSchema = {
+  body: z.object({
+    days: z.number().int().min(1).max(365),
+    reason: z.string().trim().min(1).max(500),
+  }),
+};
+
+const gymClosureSchema = {
+  body: z.object({
+    start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'start_date must be YYYY-MM-DD')
+      .refine(isCalendarDate, 'start_date is not a valid date'),
+    end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'end_date must be YYYY-MM-DD')
+      .refine(isCalendarDate, 'end_date is not a valid date'),
+    reason: z.string().trim().max(500).optional().nullable(),
+  }).refine((b) => b.end_date >= b.start_date,
+    { message: 'end_date must be on or after start_date', path: ['end_date'] })
+    .refine((b) => termExtension.daysInclusive(b.start_date, b.end_date) <= 365,
+      { message: 'A closure cannot be longer than 365 days', path: ['end_date'] }),
+};
+
+router.get('/clients/:id/pt-extensions', auth, wrap(async (req, res) => {
+  if (!await clientInOrg(req, req.params.id))
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  const data = await termExtension.listClientExtensions(tenantScope(req).orgId, req.params.id);
+  res.json({ data });
+}));
+
+router.post('/clients/:id/pt-extensions', auth, requireTrainer, validate(ptExtensionSchema), wrap(async (req, res) => {
+  const result = await termExtension.extendClient(req, req.params.id, req.body);
+  if (result.notFound) {
+    return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
+  }
+  if (result.notEnrolled) {
+    return res.status(409).json({ error: {
+      code: 'NOT_ENROLLED',
+      message: 'This client has no PT term to extend. Enroll them in PT first.',
+    } });
+  }
+  return res.status(201).json({ data: result });
+}));
+
+router.post('/pt-extensions/gym-closure/preview', auth, validate(gymClosureSchema), wrap(async (req, res) => {
+  const data = await termExtension.previewClosure(
+    tenantScope(req).orgId, req.body.start_date, req.body.end_date,
+  );
+  res.json({ data });
+}));
+
+router.post('/pt-extensions/gym-closure', auth, requireTrainer, validate(gymClosureSchema), wrap(async (req, res) => {
+  const result = await termExtension.applyGymClosure(req, req.body);
+  if (result.duplicate) {
+    return res.status(409).json({ error: {
+      code: 'DUPLICATE_CLOSURE',
+      message: 'A gym closure with these dates has already been applied.',
+    } });
+  }
+  return res.status(201).json({ data: result });
+}));
+
+router.get('/pt-extensions/gym-closures', auth, wrap(async (req, res) => {
+  const data = await termExtension.listGymClosures(tenantScope(req).orgId);
+  res.json({ data });
 }));
 
 // ─── Leads (pre-enrollment pipeline) ─────────────────────────
