@@ -166,6 +166,7 @@ const DOMAINS = {
     tables: [
       'pt_packages', 'pt_plans', 'pt_client_subscriptions', 'pt_client_renewals',
       'holds_freezes', 'session_balance', 'session_balance_consumptions',
+      'pt_term_extensions', 'pt_gym_closures',
       'membership_actions', 'pt_payment_activations',
       // The credit ledger (migration 311): policy, purchased terms and the
       // append-only session ledger that replaces term-derived balances.
