@@ -255,10 +255,17 @@ describe('100-point capacity scales', () => {
         strength_score_computed: 7.5,
         endurance_score_computed: 6,
         mobility_score_computed: 12,
+        bp_points: 7,
+        bp_category: 'Elevated',
+        anthropometric_points: 8.5,
+        body_composition_score: 12,
         overall_fitness_score: 78,
         overall_max: 100,
       },
     });
+    expect(brief.sections.capacity.bp).toMatchObject({ score: 7, category: 'Elevated', max: 10 });
+    expect(brief.sections.capacity.anthropometric).toMatchObject({ score: 8.5, max: 10 });
+    expect(brief.sections.capacity.bodyComposition).toMatchObject({ score: 12, max: 15 });
     expect(brief.sections.capacity.strength).toMatchObject({ score: 7.5, max: 15 });
     expect(brief.sections.capacity.cardio).toMatchObject({ score: 13, max: 20 });
     expect(brief.sections.capacity.endurance).toMatchObject({ score: 6, max: 15 });
@@ -283,6 +290,9 @@ describe('100-point capacity scales', () => {
       },
     });
     expect(brief.sections.capacity.overall).toBeNull();
+    expect(brief.sections.capacity.bp.score).toBeNull();
+    expect(brief.sections.capacity.anthropometric.score).toBeNull();
+    expect(brief.sections.capacity.bodyComposition.score).toBeNull();
     expect(brief.sections.capacity.strength).toMatchObject({ score: null, category: 'Below Supported Range', max: 15 });
     expect(brief.sections.capacity.cardio).toMatchObject({ score: null, category: 'Poor', max: 20 });
     expect(brief.sections.capacity.endurance.score).toBeNull();

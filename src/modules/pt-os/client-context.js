@@ -160,6 +160,7 @@ function programState(assignment, sessions = [], today = studioToday()) {
 
 async function loadDigitalTwin(clientId, orgId, {
   windowWeeks = DEFAULT_WINDOW_WEEKS, equipmentText = null, exercises = [], sources = null,
+  today = studioToday(),
 } = {}) {
   const weeks = Math.max(1, Math.min(104, Number(windowWeeks) || DEFAULT_WINDOW_WEEKS));
 
@@ -188,10 +189,13 @@ async function loadDigitalTwin(clientId, orgId, {
 
   // The brief reports "last 4 weeks" and counted sessions from the whole
   // training window — twelve weeks described as four. Filter before building.
+  const todayYmd = isoDay(today) || studioToday();
+  const todayMs = Date.parse(`${todayYmd}T00:00:00Z`);
   const recentSessions = sessions.filter((s) => {
-    if (!s?.session_date) return false;
-    const on = new Date(s.session_date).getTime();
-    return Number.isFinite(on) && on >= Date.now() - 28 * 86400000;
+    const d = s?.session_date ? isoDay(s.session_date) : null;
+    if (!d) return false;
+    const on = Date.parse(`${d}T00:00:00Z`);
+    return Number.isFinite(on) && on >= todayMs - 28 * 86400000;
   });
 
   const brief = buildBrief({
@@ -201,7 +205,7 @@ async function loadDigitalTwin(clientId, orgId, {
   const recovery = buildRecovery(checkins);
   const history = buildTrainingHistory({
     sets,
-    assignment: adherenceInputs(assignment, sessions, weeks),
+    assignment: adherenceInputs(assignment, sessions, weeks, todayYmd),
     windowWeeks: weeks,
   });
   const rules = evaluate({
@@ -218,7 +222,7 @@ async function loadDigitalTwin(clientId, orgId, {
     client, brief, recovery, history, rules,
     // Where they are in the programme they are already on — the half the
     // generator was missing.
-    program: programState(assignment, sessions),
+    program: programState(assignment, sessions, todayYmd),
     // The studio's ranges, so the plan audit judges volume against the same
     // numbers the twin used rather than re-reading them.
     landmarks,
@@ -239,7 +243,9 @@ async function loadDigitalTwin(clientId, orgId, {
  * assignment, and adherence() answers null for them rather than reporting a
  * trainer's un-assigned plan as a client's failure to turn up.
  */
-function adherenceInputs(assignment, sessions = [], windowWeeks = DEFAULT_WINDOW_WEEKS) {
+function adherenceInputs(
+  assignment, sessions = [], windowWeeks = DEFAULT_WINDOW_WEEKS, today = studioToday(),
+) {
   const perWeek = Number(assignment?.planned_days_count);
   if (!assignment || !Number.isFinite(perWeek) || perWeek <= 0) return {};
 
@@ -250,10 +256,13 @@ function adherenceInputs(assignment, sessions = [], windowWeeks = DEFAULT_WINDOW
   //
   // The cost of flooring is that adherence is unanswerable for the first week
   // of a plan, which adherence() already reports as null rather than 0%.
-  const started = assignment.start_date ? new Date(assignment.start_date) : null;
-  const startedValid = Boolean(started && !Number.isNaN(started.getTime()));
-  const elapsed = startedValid
-    ? Math.floor((Date.now() - started.getTime()) / (7 * 86400000))
+  const startedYmd = assignment.start_date ? isoDay(assignment.start_date) : null;
+  const todayYmd = isoDay(today);
+  const startedMs = startedYmd ? Date.parse(`${startedYmd}T00:00:00Z`) : NaN;
+  const todayMs = todayYmd ? Date.parse(`${todayYmd}T00:00:00Z`) : NaN;
+  const startedValid = Boolean(startedYmd && Number.isFinite(startedMs));
+  const elapsed = startedValid && Number.isFinite(todayMs)
+    ? Math.floor((todayMs - startedMs) / (7 * 86400000))
     : windowWeeks;
 
   const planWeeks = Number(assignment.duration_weeks);
@@ -270,8 +279,8 @@ function adherenceInputs(assignment, sessions = [], windowWeeks = DEFAULT_WINDOW
   // date cannot be placed inside the plan, so it is not evidence for it.
   const inPlan = (s) => {
     if (!startedValid) return true;
-    const d = s?.session_date ? new Date(s.session_date) : null;
-    return Boolean(d && !Number.isNaN(d.getTime()) && d >= started);
+    const d = s?.session_date ? isoDay(s.session_date) : null;
+    return Boolean(d && d >= startedYmd);
   };
 
   return {
@@ -429,6 +438,9 @@ function describeTwin(twin) {
       lines.push(`- ${label}: ${score}${part.category ? ` (${part.category})` : ''}${extra ? `, ${extra}` : ''}.`);
     };
     if (capacity.overall != null) lines.push(`- Overall fitness: ${capacity.overall}/100.`);
+    addCapacity('Blood pressure', capacity.bp);
+    addCapacity('Anthropometric', capacity.anthropometric);
+    addCapacity('Body composition', capacity.bodyComposition);
     addCapacity('Strength', capacity.strength,
       capacity.strength.percentile != null ? `K11 percentile ${capacity.strength.percentile}` : null);
     addCapacity('Cardio', capacity.cardio,

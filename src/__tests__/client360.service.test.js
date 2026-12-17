@@ -121,7 +121,10 @@ function sourcesFixture(overrides = {}) {
     parq: { risk_level: 'low' },
     posture: null,
     mobility: null,
-    assignment: { plan_name: 'Hypertrophy A' },
+    assignment: {
+      plan_name: 'Hypertrophy A', start_date: '2026-10-01',
+      duration_weeks: 12, planned_days_count: 3, progress_pct: 40,
+    },
     latestAssessment: { assessment_date: '2026-11-01', weight: '82.00' },
     ...overrides,
   };
@@ -210,14 +213,17 @@ describe('buildClient360 aggregation', () => {
     expect(out.assessment.capacity.overall).toBe(68);
     expect(out.training).toMatchObject({
       present: true, plan_name: 'Hypertrophy A', sessions_28d: 2, completed_28d: 1,
-      adherence_pct: 50, last_session: { date: '2026-11-12', status: 'completed' },
+      adherence_pct: 8, last_session: { date: '2026-11-12', status: 'completed' },
     });
     expect(out.nutrition).toMatchObject({
       present: true, plan_name: 'Fat loss 1800', logged_days_7d: 3, avg_calories_7d: 1767,
       targets: { calories: 1800, protein_g: 140, carbs_g: 170, fats_g: 55 },
     });
     expect(out.attendance).toMatchObject({ last_30d: 2, last_90d: 3, sessions_remaining: 7 });
-    expect(out.attendance.recent[0]).toMatchObject({ id: 'att-3', date: '2026-11-10', status: 'present' });
+    expect(out.attendance.recent[0]).toMatchObject({
+      id: 'att-3', date: '2026-11-10', status: 'present', method: 'QR',
+    });
+    expect(out.timeline.find((e) => e.kind === 'attendance').detail).toBe('QR');
     expect(out.goals.primary.pct).toBe(30);
     expect(out.finance).toMatchObject({ outstanding: 5000, due_status: 'DUE' });
     expect(out.insights[0].id).toBe('on_track');
@@ -236,7 +242,7 @@ describe('buildClient360 aggregation', () => {
       bmi: 26.1,
       sessions_remaining: 7,
       attendance_30d: 2,
-      workout_adherence_pct: 50,
+      workout_adherence_pct: 8,
       nutrition_adherence_pct: 43,
       outstanding_balance: 5000,
     });
@@ -304,7 +310,10 @@ describe('buildClient360 missing data', () => {
   it('returns nulls and present:false instead of inventing zeros', () => {
     const out = buildClient360({
       profile: profileFixture({ weight: null, body_fat: null, current_term_balance: null, balance_amount: null }),
-      sources: sourcesFixture({ assessments: [], measurements: [], sessions: [], lastSession: null, checkins: [] }),
+      sources: sourcesFixture({
+        assessments: [], measurements: [], sessions: [], lastSession: null,
+        checkins: [], assignment: null,
+      }),
       snapshot: { alerts: [], goal: { present: false }, prs: [], coach: [], baseline_done: false },
       recovery: { present: false, weeks: [] },
       brief: emptyBrief(),
@@ -408,9 +417,11 @@ describe('getClient360 tenant gate', () => {
     orgScoped.forEach((c) => expect(c.params[1]).toBe(ORG));
 
     // The subscription read has no organization column; it is reached only
-    // after the org-scoped profile gate and binds the client id.
+    // after the org-scoped profile gate and repeats the org predicate through
+    // the client row.
     const subs = calls.find((c) => c.sql.includes('pt_client_subscriptions'));
-    expect(subs.params).toEqual([CLIENT]);
+    expect(subs.sql).toContain('c.organization_id = $2');
+    expect(subs.params).toEqual([CLIENT, ORG]);
   });
 
   it('does not run the aggregation when the shared loader refuses the client', async () => {

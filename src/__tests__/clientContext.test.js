@@ -164,16 +164,16 @@ describe('adherence inputs', () => {
   });
 
   it('prescribes only across the weeks the plan has actually run', () => {
-    const twoWeeksAgo = new Date(Date.now() - 15 * 86400000).toISOString().slice(0, 10);
-    const eightDaysAgo = new Date(Date.now() - 8 * 86400000).toISOString().slice(0, 10);
+    const today = '2026-07-31';
     const out = adherenceInputs(
-      { planned_days_count: 3, duration_weeks: 12, start_date: twoWeeksAgo },
+      { planned_days_count: 3, duration_weeks: 12, start_date: '2026-07-17' },
       [
-        { status: 'completed', session_date: eightDaysAgo },
-        { status: 'completed', session_date: eightDaysAgo },
-        { status: 'skipped', session_date: eightDaysAgo },
+        { status: 'completed', session_date: '2026-07-23' },
+        { status: 'completed', session_date: '2026-07-23' },
+        { status: 'skipped', session_date: '2026-07-23' },
       ],
       12,
+      today,
     );
     // A plan that began a fortnight ago has prescribed 6 sessions, not 36.
     // Charging it the whole window would invent a missed-session problem.
@@ -185,33 +185,32 @@ describe('adherence inputs', () => {
     // Two sessions logged BEFORE it started were counted against its
     // prescription, letting adherence climb past what the plan could have
     // asked for and reporting a client who stopped turning up as caught up.
-    const twoWeeksAgo = new Date(Date.now() - 15 * 86400000).toISOString().slice(0, 10);
-    const beforePlan = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
-    const inPlan = new Date(Date.now() - 8 * 86400000).toISOString().slice(0, 10);
     const out = adherenceInputs(
-      { planned_days_count: 3, duration_weeks: 12, start_date: twoWeeksAgo },
+      { planned_days_count: 3, duration_weeks: 12, start_date: '2026-07-17' },
       [
-        { status: 'completed', session_date: beforePlan },
-        { status: 'completed', session_date: beforePlan },
-        { status: 'completed', session_date: inPlan },
-        { status: 'skipped', session_date: inPlan },
+        { status: 'completed', session_date: '2026-06-01' },
+        { status: 'completed', session_date: '2026-06-01' },
+        { status: 'completed', session_date: '2026-07-23' },
+        { status: 'skipped', session_date: '2026-07-23' },
       ],
       12,
+      '2026-07-31',
     );
     expect(out.completed).toBe(1);
   });
 
   it('counts complete weeks only, so a week in progress is not yet owed', () => {
-    const threeDays = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
     // Rounding up here would tell a trainer their client had missed three
     // sessions on the Wednesday of a plan that started Sunday.
-    expect(adherenceInputs({ planned_days_count: 3, duration_weeks: 12, start_date: threeDays }, [], 12))
-      .toEqual({ prescribed: 0, completed: 0 });
+    expect(adherenceInputs(
+      { planned_days_count: 3, duration_weeks: 12, start_date: '2026-07-28' }, [], 12, '2026-07-31',
+    )).toEqual({ prescribed: 0, completed: 0 });
   });
 
   it('never prescribes past the plan\'s own duration', () => {
-    const longAgo = new Date(Date.now() - 200 * 86400000).toISOString().slice(0, 10);
-    const out = adherenceInputs({ planned_days_count: 4, duration_weeks: 6, start_date: longAgo }, [], 12);
+    const out = adherenceInputs(
+      { planned_days_count: 4, duration_weeks: 6, start_date: '2026-01-01' }, [], 12, '2026-07-31',
+    );
     expect(out.prescribed).toBe(24);
   });
 });

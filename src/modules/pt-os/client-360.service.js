@@ -17,9 +17,28 @@ const { loadClientSources } = require('./authoritative-client');
 const { buildSnapshot, weightSeries } = require('./client-snapshot');
 const { buildRecovery } = require('./recovery');
 const { buildBrief } = require('./training-brief');
+const { adherenceInputs } = require('./client-context');
+const { adherence } = require('./training-history');
 
 const TIMELINE_LIMIT = 20;
 const RECENT_LIMIT = 10;
+
+const ATTENDANCE_METHOD_LABEL = {
+  qr: 'QR',
+  manual: 'Manual',
+  face: 'Face',
+  face_id: 'Face ID',
+  fingerprint: 'Fingerprint',
+  touch_id: 'Touch ID',
+  passkey: 'Passkey',
+  biometric: 'Biometric',
+};
+
+const attendanceMethodLabel = (method) => {
+  if (method === null || method === undefined || method === '') return null;
+  const key = String(method);
+  return ATTENDANCE_METHOD_LABEL[key] ?? key;
+};
 
 const num = (value) => {
   if (value === null || value === undefined || value === '') return null;
@@ -102,6 +121,11 @@ function buildClient360({
 
   const sessions = sources.sessions || [];
   const completedSessions = sessions.filter((s) => s.status === 'completed').length;
+  // Adherence is completed against the sessions the active plan prescribed
+  // over its complete elapsed weeks, capped to this 28-day window. Completed
+  // over logged answers "of what they did, how much was finished" — a client
+  // who logged nothing still read 100%. No active plan answers null.
+  const workoutAdherence = adherence(adherenceInputs(sources.assignment, sessions, 4, today));
   const loggedNutrition = nutritionLogs.filter((l) => num(l.calories_consumed) > 0);
   const remainingSessions = balances.length
     ? balances.reduce((sum, b) => sum + (num(b.remaining_sessions) ?? 0), 0)
@@ -117,7 +141,7 @@ function buildClient360({
       kind: 'attendance',
       at: ymd(a.date),
       title: a.status === 'absent' ? 'Marked absent' : 'Checked in',
-      detail: a.method ? String(a.method) : null,
+      detail: attendanceMethodLabel(a.method),
     });
   }
   for (const [i, s] of sessions.entries()) {
@@ -209,7 +233,7 @@ function buildClient360({
       bmi: brief.sections.body.bmi ?? null,
       sessions_remaining: remainingSessions,
       attendance_30d: inWindow(30),
-      workout_adherence_pct: pct(completedSessions, sessions.length),
+      workout_adherence_pct: workoutAdherence.pct ?? null,
       nutrition_adherence_pct: diet ? pct(loggedNutrition.length, 7) : null,
       outstanding_balance: num(profile.current_term_balance) ?? num(profile.balance_amount),
     },
@@ -229,7 +253,7 @@ function buildClient360({
       progress_pct: brief.sections.history.progress_pct ?? null,
       sessions_28d: sessions.length,
       completed_28d: completedSessions,
-      adherence_pct: pct(completedSessions, sessions.length),
+      adherence_pct: workoutAdherence.pct ?? null,
       last_session: sources.lastSession
         ? { date: ymd(sources.lastSession.session_date), status: sources.lastSession.status }
         : null,
@@ -259,7 +283,7 @@ function buildClient360({
         id: a.id,
         date: ymd(a.date),
         status: a.status,
-        method: a.method ?? null,
+        method: attendanceMethodLabel(a.method),
         check_in_time: a.check_in_time ?? null,
       })),
       packages: balances.map((b) => ({
@@ -380,9 +404,14 @@ async function getClient360(orgId, clientId) {
       `SELECT plan_name, start_date::text AS start_date, end_date::text AS end_date, status
          FROM pt_client_subscriptions
         WHERE client_id = $1
+          AND EXISTS (
+            SELECT 1 FROM pt_clients c
+             WHERE c.id = pt_client_subscriptions.client_id
+               AND c.organization_id = $2
+          )
         ORDER BY start_date DESC NULLS LAST, created_at DESC
         LIMIT 1`,
-      [clientId],
+      [clientId, orgId],
     ).then((r) => r.rows[0] || null),
   ]);
 
