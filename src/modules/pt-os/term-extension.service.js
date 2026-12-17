@@ -92,6 +92,27 @@ async function extendLocked(tx, client, days, { source, reason, gymClosureId = n
     [days, today, client.organization_id, client.id]
   );
 
+  // Ledger-authoritative clients (migration 311): availability is read from
+  // pt_terms.valid_until, not session_balance, so the matching term must move
+  // too or the extra days would never be usable. The ledger itself is
+  // append-only; no entry is rewritten. `oldEnd` is the client's current term
+  // end, so a later term cannot be overlapped in the normal flow.
+  await tx.query(
+    `UPDATE pt_terms
+        SET valid_until = valid_until + $1::int,
+            status = CASE WHEN status = 'expired'
+                           AND valid_until + $1::int >= $2::date
+                          THEN 'active' ELSE status END,
+            expired_at = CASE WHEN status = 'expired'
+                               AND valid_until + $1::int >= $2::date
+                              THEN NULL ELSE expired_at END,
+            updated_at = NOW()
+      WHERE organization_id = $3 AND client_id = $4
+        AND status <> 'cancelled'
+        AND valid_until = $5::date`,
+    [days, today, client.organization_id, client.id, oldEnd]
+  );
+
   // The current term's history snapshot. Renewal rows are keyed by the term
   // they started, so this touches exactly the row that ends on the old date.
   await tx.query(

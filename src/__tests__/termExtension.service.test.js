@@ -109,6 +109,12 @@ describe('extending one client', () => {
     const [subscription] = at(/^UPDATE pt_client_subscriptions/);
     expect(subscription.params).toEqual([15, CLIENT, '2026-12-10', '2026-12-01']);
 
+    const [ledgerTerm] = at(/^UPDATE pt_terms/);
+    expect(ledgerTerm.params).toEqual([15, TODAY, ORG, CLIENT, '2026-12-10']);
+    expect(ledgerTerm.sql).toMatch(/valid_until = valid_until \+ \$1::int/);
+    expect(ledgerTerm.sql).toMatch(/status = CASE WHEN status = 'expired'/);
+    expect(ledgerTerm.sql).not.toMatch(/session_count/);
+
     const [insert] = at(/^INSERT INTO pt_term_extensions/);
     expect(insert.params).toEqual([ORG, CLIENT, null, 15, '2026-12-10', '2026-12-25', 'manual', 'Studio closed']);
 
@@ -234,6 +240,11 @@ describe('gym closures', () => {
     const extensionInserts = at(/^INSERT INTO pt_term_extensions/);
     expect(extensionInserts).toHaveLength(2);
     expect(extensionInserts[0].params).toEqual([ORG, 'c1', 'g1', 10, '2026-12-10', '2026-12-20', 'gym_closure', 'Renovation']);
+
+    const ledgerTermUpdates = at(/^UPDATE pt_terms/);
+    expect(ledgerTermUpdates).toHaveLength(2);
+    expect(ledgerTermUpdates[0].params).toEqual([10, TODAY, ORG, 'c1', '2026-12-10']);
+    expect(ledgerTermUpdates[1].params).toEqual([6, TODAY, ORG, 'c2', '2027-01-10']);
 
     expect(logActivity).toHaveBeenCalledWith(req, 'gym_closure.pt_extend', 'pt_gym_closure', 'g1', {
       start_date: '2026-12-01', end_date: '2026-12-15', days: 15, reason: 'Renovation', clients: 2,
