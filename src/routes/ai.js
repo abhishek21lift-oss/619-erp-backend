@@ -10,6 +10,7 @@ const { tenantScope } = require('../lib/tenant-db');
 const { clientInOrg } = require('../lib/orgGuard');
 const logger     = require('../lib/logger');
 const aiConfig   = require('../lib/ai/config');
+const engines    = require('../lib/ai/engines');
 
 // The caller's organization, bound into every query as `organization_id = $x`.
 // Always a real org for the trainer these routes admit; if it were ever null
@@ -19,7 +20,6 @@ function orgParam(req) {
   return scope.orgId;
 }
 const { routedChat, routedStream }     = require('../lib/ai/router');
-const { pingModel }                    = require('../lib/ai/openrouter');
 const { models, INTENT_ROUTES }        = require('../lib/ai/models');
 const { logUsage, getUserUsage, getModelStats } = require('../lib/ai/usage');
 const { usageFields, meteredChat } = require('../lib/ai/metering');
@@ -111,23 +111,12 @@ function publicAiMessage(err) {
 
 /* ─── Guard ─────────────────────────────────────────────────────────────── */
 function requireConfigured(req, res, next) {
-  const apiKey = aiConfig.apiKey();
-  const baseUrl = aiConfig.baseUrl();
-
-  if (!apiKey) {
+  if (!engines.isConfigured()) {
     return res.status(501).json({
       error: 'AI not configured',
-      message: aiConfig.configurationProblem(),
+      message: engines.configurationProblem(),
     });
   }
-
-  if (!baseUrl) {
-    return res.status(501).json({
-      error: 'AI not configured',
-      message: 'AI_BASE_URL is not configured.',
-    });
-  }
-
   next();
 }
 
@@ -945,7 +934,7 @@ router.post('/chat', auth, requireConfigured, async (req, res) => {
     await pool.query(
       `INSERT INTO ai_messages (conversation_id, role, content, provider, meta)
        VALUES ($1,'assistant',$2,$3,$4::jsonb)`,
-      [convId, fullContent, aiConfig.providerFromBase(), JSON.stringify(messageMeta)]
+      [convId, fullContent, chatMeta?.provider || aiConfig.providerFromBase(), JSON.stringify(messageMeta)]
     );
 
     // Update conversation timestamp
@@ -956,6 +945,7 @@ router.post('/chat', auth, requireConfigured, async (req, res) => {
       user_id:         req.user.id,
       conversation_id: convId,
       model:           chatMeta?.model || routedModel,
+      provider:        chatMeta?.provider ?? undefined,
       intent_type:     'chat',
       organization_id: req.user?.organization_id ?? null,
       routed_via:      chatMeta?.routed_via ?? null,
@@ -1857,6 +1847,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
     logUsage({
       user_id:           req.user.id,
       model:             streamMeta.model,
+      provider:          streamMeta.provider ?? undefined,
       intent_type:       'workout',
       organization_id:   req.user?.organization_id ?? null,
       routed_via:        streamMeta.routed_via ?? null,
@@ -2301,6 +2292,7 @@ router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
     logUsage({
       user_id:           req.user.id,
       model:             streamMeta.model,
+      provider:          streamMeta.provider ?? undefined,
       intent_type:       'diet',
       organization_id:   req.user?.organization_id ?? null,
       routed_via:        streamMeta.routed_via ?? null,
@@ -2526,6 +2518,7 @@ router.post('/progress/analyze', auth, requireTrainer, requireConfigured, async 
     logUsage({
       user_id:           req.user.id,
       model:             streamMeta.model,
+      provider:          streamMeta.provider ?? undefined,
       intent_type:       'progress',
       organization_id:   req.user?.organization_id ?? null,
       routed_via:        streamMeta.routed_via ?? null,
@@ -2683,6 +2676,7 @@ router.post('/fitness-testing/analyze', auth, requireConfigured, async (req, res
     logUsage({
       user_id:           req.user.id,
       model:             streamMeta.model,
+      provider:          streamMeta.provider ?? undefined,
       intent_type:       'fitness_testing',
       organization_id:   req.user?.organization_id ?? null,
       routed_via:        streamMeta.routed_via ?? null,
@@ -2823,6 +2817,7 @@ router.post('/posture/analyze', auth, requireTrainer, requireConfigured, async (
     logUsage({
       user_id: req.user.id,
       model: streamMeta.model,
+      provider: streamMeta.provider ?? undefined,
       intent_type: 'assessment',
       organization_id: req.user?.organization_id ?? null,
       routed_via: streamMeta.routed_via ?? null,
@@ -3006,6 +3001,7 @@ router.post('/business/insights', auth, requireTrainer, requireConfigured, async
     await logUsage({
       user_id:           req.user.id,
       model:             result.model,
+      provider:          result.provider ?? undefined,
       intent_type:       'business',
       organization_id:   req.user?.organization_id ?? null,
       routed_via:        result.routed_via ?? null,
@@ -3106,6 +3102,7 @@ router.post('/business/churn', auth, requireTrainer, requireConfigured, async (r
     await logUsage({
       user_id:           req.user.id,
       model:             result.model,
+      provider:          result.provider ?? undefined,
       intent_type:       'business',
       organization_id:   req.user?.organization_id ?? null,
       routed_via:        result.routed_via ?? null,
@@ -3238,6 +3235,40 @@ router.get('/model-stats', auth, requireTrainer, async (req, res) => {
    GET /api/ai/health
    ═══════════════════════════════════════════════════════════════════════════ */
 router.get('/health', auth, requireTrainer, async (req, res) => {
+  const { snapshot, engine } = engines.active();
+  if (snapshot.active_engine === 'opencode') {
+    const health = await engine.health();
+    let primaryModel = snapshot.opencode_model || null;
+    let modelProblem = null;
+    if (health.ok) {
+      try {
+        const chain = await engine.resolveChain(snapshot);
+        primaryModel = chain[0]?.model || primaryModel;
+      } catch (err) {
+        modelProblem = err.message;
+      }
+    }
+    const problem = health.problem || modelProblem || null;
+    const configured = Boolean(health.configured);
+    return res.json({
+      configured,
+      engine: 'opencode',
+      active_engine: 'opencode',
+      state: health.state,
+      overall: health.ok && !modelProblem ? 'ok' : (configured ? 'degraded' : 'not_configured'),
+      ...(configured && problem ? { reason: problem } : {}),
+      ...(!configured ? { reason: problem || 'OpenCode is not configured.' } : {}),
+      models: {
+        primary: {
+          model: primaryModel || 'auto',
+          status: health.ok && !modelProblem ? 'ok' : 'error',
+          latency_ms: health.latency_ms,
+          ...(problem ? { error: String(problem).slice(0, 200) } : {}),
+        },
+      },
+    });
+  }
+
   // Read through lib/ai/config.js, not process.env directly. This line used to
   // check OPENROUTER_API_KEY alone while the code that CALLS the provider
   // checks AI_API_KEY first — so a box configured with AI_API_KEY had working
@@ -3246,19 +3277,24 @@ router.get('/health', auth, requireTrainer, async (req, res) => {
   if (!aiConfig.isConfigured()) {
     return res.json({
       configured: false,
+      engine: 'openrouter',
+      active_engine: snapshot.active_engine,
       reason: aiConfig.configurationProblem(),
       models: { primary: models.primary, secondary: models.secondary, fallback: models.fallback },
     });
   }
 
+  const openrouter = engines.engineFor('openrouter');
   const [primary, secondary, fallback] = await Promise.all([
-    pingModel(models.primary),
-    pingModel(models.secondary),
-    pingModel(models.fallback),
+    openrouter.ping(models.primary),
+    openrouter.ping(models.secondary),
+    openrouter.ping(models.fallback),
   ]);
 
   res.json({
     configured: true,
+    engine: 'openrouter',
+    active_engine: snapshot.active_engine,
     models: { primary, secondary, fallback },
     overall: [primary, secondary, fallback].some(m => m.status === 'ok') ? 'ok' : 'degraded',
   });
@@ -3330,6 +3366,8 @@ router.post('/test', auth, requireTrainer, requireConfigured, async (req, res) =
       success:      true,
       message:      result.content,
       model:        result.model,
+      provider:     result.provider ?? null,
+      engine:       result.engine ?? null,
       tier:         result.tier,
       latency_ms:   result.latency_ms,
       used_fallback:result.used_fallback,
@@ -3343,10 +3381,32 @@ router.post('/test', auth, requireTrainer, requireConfigured, async (req, res) =
    10. PROVIDER SETTINGS  (admin — for integrations page)
    ═══════════════════════════════════════════════════════════════════════════ */
 router.get('/provider-settings', auth, requireTrainer, async (req, res) => {
+  const { snapshot } = engines.active();
+  if (snapshot.active_engine === 'opencode') {
+    const configured = engines.isConfigured(snapshot);
+    return res.json({
+      data: {
+        engine:       'opencode',
+        active_engine: 'opencode',
+        provider:     'opencode',
+        configured,
+        key_source:   null,
+        models: {
+          primary:   snapshot.opencode_model || 'auto',
+          secondary: null,
+          fallback:  null,
+        },
+        base_url: null,
+        problem: configured ? null : engines.configurationProblem(snapshot),
+      },
+    });
+  }
   res.json({
     data: {
+      engine:     'openrouter',
+      active_engine: snapshot.active_engine,
       provider:   aiConfig.providerFromBase(),
-      configured: aiConfig.isConfigured(),
+      configured: engines.isConfigured(snapshot),
       // WHICH variable is live, never the key itself. The question during a
       // rotation is "which name is in play", and answering it has never
       // required revealing the value.

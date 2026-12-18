@@ -228,6 +228,7 @@ async function ask({ req, message, signal, onDelta, requestId = null }) {
     organization_id: orgId,
     conversation_id: conversationId,
     model: meta?.model ?? null,
+    provider: meta?.provider ?? undefined,
     intent_type: plan.intent,
     ...usage,
     latency_ms: elapsed,

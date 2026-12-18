@@ -361,16 +361,21 @@ const COMMANDS = {
     // Checked before the cooldown is claimed, so pressing it on a box with no
     // key is a clear 503 rather than a failed request that locks the button.
     get unavailable() {
-      return aiConfig.isConfigured() ? null : aiConfig.configurationProblem();
+      const engines = require('../../lib/ai/engines');
+      return engines.isConfigured() ? null : engines.configurationProblem();
     },
     async run() {
       // Required lazily: the AI stack pulls a large dependency tree, and a
       // console that never presses this button should not pay for it at boot.
       const { routedChat } = require('../../lib/ai/router');
       const { resolveModel } = require('../../lib/ai/models');
+      const engineSettings = require('../../lib/ai/engineSettings');
+      const snapshot = engineSettings.snapshot();
       // What routing asks for. The production path, unchanged: same intent
       // table, same tiers, same fallback chain, same gateway, same key.
-      const asked = resolveModel('chat');
+      const asked = snapshot.active_engine === 'opencode'
+        ? { model: snapshot.opencode_model || 'auto', tier: 'primary' }
+        : resolveModel('chat');
       const base = aiGateway.describeBase();
       const gatewayInfo = { endpoint: base.ok ? base.endpoint : null, openrouter: base.ok ? base.isOpenRouter : null };
       const t0 = Date.now();
@@ -383,13 +388,16 @@ const COMMANDS = {
         return {
           ok: true,
           latency_ms: Date.now() - t0,
-          requested_model: asked.model,
+          engine: res?.engine ?? snapshot.active_engine,
+          requested_model: res?.requested_model ?? asked.model,
           requested_tier: asked.tier,
           // `model` kept for older consoles: it has always meant the model that ANSWERED.
           model: res?.model ?? null,
           served_tier: res?.tier ?? null,
-          provider: res?.routed_via?.provider ?? null,
-          provider_source: res?.routed_via ? 'X-Routed-Via header' : 'not reported by the gateway',
+          provider: res?.routed_via?.provider ?? res?.provider ?? null,
+          provider_source: res?.routed_via
+            ? 'X-Routed-Via header'
+            : (res?.provider ? 'engine metadata' : 'not reported by the gateway'),
           used_fallback: res?.used_fallback ?? null,
           gateway_fallback_attempts: res?.gateway_fallback_attempts ?? null,
           gateway: gatewayInfo,

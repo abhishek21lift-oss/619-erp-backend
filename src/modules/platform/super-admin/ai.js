@@ -11,7 +11,10 @@ const {
 } = require('./shared');
 const aiQuota = require('../../../lib/aiQuota');
 const aiSettings = require('../../../lib/ai/settings');
+const aiEngineSettings = require('../../../lib/ai/engineSettings');
+const engines = require('../../../lib/ai/engines');
 const { models: aiModels, DEFAULTS: AI_DEFAULTS } = require('../../../lib/ai/models');
+const logger = require('../../../lib/logger');
 
 const AI_MAX_DAYS = 365;
 function aiDays(v, dflt = 30) {
@@ -468,6 +471,379 @@ router.put('/ai/routing', async (req, res, next) => {
     res.json({ data: rows[0] });
   } catch (err) { next(err); }
 });
+// ── GET|PUT /ai/engine — exclusive dual-engine global switch ─────────────────
+//
+// One row in ai_engine_settings decides which engine serves every NEW AI
+// request. Writes carry config_version as an optimistic-concurrency token: a
+// stale write is refused instead of silently overwriting another operator's
+// change. Switching to OpenCode requires an explicit privacy/commercial policy
+// acknowledgment, a reachable runtime, and at least one eligible model.
+const AI_ENGINE_MODEL_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._:/-]+$/;
+
+function serializeEngineRow(row) {
+  const r = aiEngineSettings.normalizeRow(row);
+  return {
+    ...r,
+    updated_by: row?.updated_by ?? null,
+    updated_by_name: row?.updated_by_name ?? null,
+    updated_at: row?.updated_at ?? null,
+  };
+}
+
+function serializeEngineConfig(row) {
+  const r = aiEngineSettings.normalizeRow(row);
+  return {
+    active_engine: r.active_engine,
+    opencode_model: r.opencode_model,
+    opencode_allowed_tools: r.opencode_allowed_tools,
+    opencode_require_free: r.opencode_require_free,
+    opencode_allow_paid: r.opencode_allow_paid,
+    opencode_policy_ack: r.opencode_policy_ack,
+  };
+}
+
+function engineModelEligible(model, snapshot) {
+  if (!model || model.enabled === false) return false;
+  if ((model.type || 'chat') !== 'chat') return false;
+  if (model.free) return true;
+  return snapshot.opencode_allow_paid === true && snapshot.opencode_require_free === false;
+}
+
+async function persistEngineModels(engine, models) {
+  const rows = (Array.isArray(models) ? models : []).slice(0, 500)
+    .filter((m) => m && m.id)
+    .map((m) => ({
+      provider: String(m.providerID || m.provider || engine).slice(0, 120),
+      model_id: String(m.id).slice(0, 200),
+      name: m.name ? String(m.name).slice(0, 200) : null,
+      free: Boolean(m.free),
+      enabled: m.enabled !== false,
+      context_limit: Number.isFinite(Number(m.context_limit)) ? Number(m.context_limit) : null,
+      output_limit: Number.isFinite(Number(m.output_limit)) ? Number(m.output_limit) : null,
+      capabilities: m.capabilities ?? null,
+      meta: { type: m.type || 'chat', status: m.status ?? null, cost: m.cost ?? null },
+    }));
+  if (!rows.length) return;
+  try {
+    await pool.query(
+      `WITH removed AS (DELETE FROM ai_engine_model_cache WHERE engine = $1)
+       INSERT INTO ai_engine_model_cache
+         (engine, provider, model_id, name, free, enabled, context_limit, output_limit, capabilities, meta, fetched_at)
+       SELECT $1, x.provider, x.model_id, x.name, x.free, x.enabled,
+              x.context_limit, x.output_limit, x.capabilities, x.meta, now()
+         FROM jsonb_to_recordset($2::jsonb) AS x(
+           provider text, model_id text, name text, free boolean, enabled boolean,
+           context_limit integer, output_limit integer, capabilities jsonb, meta jsonb
+         )
+       ON CONFLICT (engine, provider, model_id) DO UPDATE
+         SET name = EXCLUDED.name, free = EXCLUDED.free, enabled = EXCLUDED.enabled,
+             context_limit = EXCLUDED.context_limit, output_limit = EXCLUDED.output_limit,
+             capabilities = EXCLUDED.capabilities, meta = EXCLUDED.meta, fetched_at = now()`,
+      [engine, JSON.stringify(rows)]
+    );
+  } catch (err) {
+    logger.warn({ err: err.message, engine }, 'ai_engine_model_cache_write_failed');
+  }
+}
+
+async function readCachedEngineModels(engine, snapshot) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT provider, model_id, name, free, enabled, context_limit, output_limit,
+              capabilities, meta, fetched_at
+         FROM ai_engine_model_cache
+        WHERE engine = $1
+        ORDER BY provider, model_id
+        LIMIT 500`,
+      [engine]
+    );
+    return rows.map((r) => {
+      const model = {
+        engine,
+        id: r.model_id,
+        providerID: r.provider,
+        provider: engine,
+        name: r.name || r.model_id,
+        free: Boolean(r.free),
+        enabled: r.enabled !== false,
+        type: r.meta?.type || 'chat',
+        status: r.meta?.status ?? null,
+        context_limit: r.context_limit ?? null,
+        output_limit: r.output_limit ?? null,
+        capabilities: r.capabilities ?? null,
+        cost: r.meta?.cost ?? null,
+        fetched_at: r.fetched_at,
+      };
+      return { ...model, eligible: engine === 'opencode' ? engineModelEligible(model, snapshot) : model.free };
+    });
+  } catch (err) {
+    logger.warn({ err: err.message, engine }, 'ai_engine_model_cache_read_failed');
+    return [];
+  }
+}
+
+router.get('/ai/engine', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM ai_engine_settings WHERE id = TRUE');
+    const row = rows[0] || aiEngineSettings.DEFAULTS;
+    res.json({
+      data: {
+        ...serializeEngineRow(row),
+        engines: aiEngineSettings.ENGINES,
+        allowed_tools: aiEngineSettings.ALLOWED_TOOL_OPTIONS,
+      },
+    });
+  } catch (err) { next(err); }
+});
+
+router.get('/ai/engine/models', async (req, res, next) => {
+  try {
+    const engineName = req.query.engine ? String(req.query.engine) : aiEngineSettings.activeEngine();
+    if (!aiEngineSettings.ENGINES.includes(engineName)) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'Unknown engine.' } });
+    }
+    // Read the settings row so eligibility reflects the latest committed policy.
+    const { rows: settingRows } = await pool.query('SELECT * FROM ai_engine_settings WHERE id = TRUE');
+    const snapshot = aiEngineSettings.normalizeRow(settingRows[0]);
+    const adapter = engines.engineFor(engineName);
+    const fresh = req.query.refresh === '1' || req.query.fresh === 'true';
+    try {
+      const discovered = await adapter.listModels({ fresh });
+      const models = discovered.map((m) => ({
+        ...m,
+        eligible: engineName === 'opencode' ? engineModelEligible(m, snapshot) : m.free,
+      }));
+      await persistEngineModels(engineName, discovered);
+      res.json({ data: { engine: engineName, models, stale: false } });
+    } catch (err) {
+      const cached = await readCachedEngineModels(engineName, snapshot);
+      res.json({
+        data: {
+          engine: engineName,
+          models: cached,
+          stale: true,
+          problem: String(err?.message || 'Model catalogue could not be loaded').slice(0, 200),
+        },
+      });
+    }
+  } catch (err) { next(err); }
+});
+
+router.get('/ai/engine/health', async (req, res, next) => {
+  try {
+    const [settingRows, openrouterHealth, opencodeHealth] = await Promise.all([
+      pool.query('SELECT active_engine, config_version FROM ai_engine_settings WHERE id = TRUE'),
+      engines.engineFor('openrouter').health(),
+      engines.engineFor('opencode').health(),
+    ]);
+    const snap = aiEngineSettings.snapshot();
+    const row = settingRows.rows[0] || {};
+    res.json({
+      data: {
+        active_engine: row.active_engine || snap.active_engine,
+        config_version: Number(row.config_version) || snap.config_version,
+        engines: { openrouter: openrouterHealth, opencode: opencodeHealth },
+      },
+    });
+  } catch (err) { next(err); }
+});
+
+router.get('/ai/engine/audit', async (req, res, next) => {
+  try {
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 50;
+    const rawBefore = req.query.before === undefined ? null : Number(req.query.before);
+    if (rawBefore !== null && (!Number.isInteger(rawBefore) || rawBefore < 1)) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'before must be a positive integer.' } });
+    }
+    const { rows } = await pool.query(
+      `SELECT id, action, previous_engine, new_engine, config_version, old_config, new_config,
+              actor_id, actor_name, ip_address, user_agent, created_at
+         FROM ai_engine_audit_log
+        WHERE ($1::bigint IS NULL OR id < $1::bigint)
+        ORDER BY id DESC
+        LIMIT $2`,
+      [rawBefore, limit]
+    );
+    res.json({ data: rows.map((r) => ({ ...r, id: Number(r.id) })) });
+  } catch (err) { next(err); }
+});
+
+router.put('/ai/engine', async (req, res, next) => {
+  try {
+    const body = req.body || {};
+    const expectedVersion = Number(body.config_version);
+    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'config_version must be a positive integer.' } });
+    }
+
+    const { rows: currentRows } = await pool.query('SELECT * FROM ai_engine_settings WHERE id = TRUE');
+    const current = currentRows[0];
+    if (!current) {
+      return res.status(503).json({ error: { code: 'ENGINE_CONFIG_UNAVAILABLE', message: 'AI engine settings row is missing; run migrations.' } });
+    }
+    if (Number(current.config_version) !== expectedVersion) {
+      return res.status(409).json({
+        error: {
+          code: 'VERSION_CONFLICT',
+          message: `AI engine settings changed (current version ${Number(current.config_version)}). Reload and try again.`,
+          config_version: Number(current.config_version),
+        },
+      });
+    }
+
+    const before = aiEngineSettings.normalizeRow(current);
+    const next = { ...before };
+    let sawField = false;
+    const invalid = (message) => res.status(400).json({ error: { code: 'VALIDATION', message } });
+
+    if (Object.prototype.hasOwnProperty.call(body, 'active_engine')) {
+      sawField = true;
+      if (!aiEngineSettings.ENGINES.includes(body.active_engine)) {
+        return invalid(`active_engine must be one of: ${aiEngineSettings.ENGINES.join(', ')}.`);
+      }
+      next.active_engine = body.active_engine;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'opencode_model')) {
+      sawField = true;
+      const raw = body.opencode_model;
+      if (raw === null || raw === '') next.opencode_model = null;
+      else if (typeof raw !== 'string') return invalid('opencode_model must be a string or null.');
+      else {
+        const model = raw.trim();
+        if (model.length > 200 || !AI_ENGINE_MODEL_RE.test(model)) {
+          return invalid('opencode_model must look like "provider/model".');
+        }
+        next.opencode_model = model;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'opencode_allowed_tools')) {
+      sawField = true;
+      const tools = body.opencode_allowed_tools;
+      if (!Array.isArray(tools)) return invalid('opencode_allowed_tools must be an array.');
+      const unknown = tools.filter((t) => typeof t !== 'string' || !aiEngineSettings.SAFE_TOOL_ALLOWLIST.includes(t));
+      if (unknown.length) {
+        return invalid(`Unknown or disallowed tool. Allowed: ${aiEngineSettings.SAFE_TOOL_ALLOWLIST.join(', ')}.`);
+      }
+      next.opencode_allowed_tools = aiEngineSettings.normalizeTools(tools);
+    }
+    for (const key of ['opencode_require_free', 'opencode_allow_paid', 'opencode_policy_ack']) {
+      if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+      sawField = true;
+      if (typeof body[key] !== 'boolean') return invalid(`${key} must be a boolean.`);
+      next[key] = body[key];
+    }
+    if (!sawField) {
+      return res.status(400).json({ error: { code: 'VALIDATION', message: 'No fields to update' } });
+    }
+    if (next.opencode_require_free && next.opencode_allow_paid) {
+      return invalid('opencode_allow_paid cannot be true while opencode_require_free is true.');
+    }
+
+    let effectiveModel = null;
+    if (next.active_engine === 'opencode') {
+      if (!next.opencode_policy_ack) {
+        return res.status(409).json({
+          error: {
+            code: 'POLICY_NOT_ACKNOWLEDGED',
+            message: 'Acknowledge the OpenCode provider privacy and commercial-usage terms before enabling OpenCode.',
+          },
+        });
+      }
+      const opencode = engines.engineFor('opencode');
+      if (!opencode.isConfigured()) {
+        return res.status(409).json({
+          error: {
+            code: 'ENGINE_NOT_READY',
+            message: opencode.configurationProblem() || 'OpenCode runtime is not configured.',
+          },
+        });
+      }
+      const health = await opencode.health();
+      if (!health.ok) {
+        return res.status(409).json({
+          error: {
+            code: 'ENGINE_NOT_READY',
+            message: String(health.problem || `OpenCode is ${health.state}.`).slice(0, 200),
+            state: health.state,
+          },
+        });
+      }
+      try {
+        const chain = await opencode.resolveChain(next);
+        effectiveModel = chain[0]?.model ?? null;
+      } catch (err) {
+        return res.status(409).json({
+          error: {
+            code: err?.code || 'NO_ELIGIBLE_MODEL',
+            message: String(err?.message || 'No eligible OpenCode model is available.').slice(0, 200),
+          },
+        });
+      }
+    }
+
+    const action = before.active_engine !== next.active_engine ? 'engine_switched' : 'engine_config_updated';
+    const oldConfig = serializeEngineConfig(current);
+    const newConfig = { ...serializeEngineConfig(next) };
+    const { rows: updatedRows } = await pool.query(
+      `WITH updated AS (
+         UPDATE ai_engine_settings
+            SET active_engine = $1,
+                opencode_model = $2,
+                opencode_allowed_tools = $3::jsonb,
+                opencode_require_free = $4,
+                opencode_allow_paid = $5,
+                opencode_policy_ack = $6,
+                config_version = config_version + 1,
+                updated_by = $7,
+                updated_by_name = $8,
+                updated_at = now()
+          WHERE id = TRUE AND config_version = $9
+         RETURNING *
+       ), logged AS (
+         INSERT INTO ai_engine_audit_log
+           (action, previous_engine, new_engine, config_version, old_config, new_config,
+            actor_id, actor_name, ip_address, user_agent)
+         SELECT $10, $11, $12, updated.config_version, $13::jsonb, $14::jsonb,
+                $7, $8, $15, $16
+           FROM updated
+       )
+       SELECT * FROM updated`,
+      [
+        next.active_engine, next.opencode_model, JSON.stringify(next.opencode_allowed_tools),
+        next.opencode_require_free, next.opencode_allow_paid, next.opencode_policy_ack,
+        req.user?.id || null, req.user?.name || null, expectedVersion,
+        action, before.active_engine, next.active_engine,
+        JSON.stringify(oldConfig), JSON.stringify(newConfig),
+        req.ip || null, req.get('user-agent') || null,
+      ]
+    );
+    if (!updatedRows[0]) {
+      const { rows: latest } = await pool.query('SELECT config_version FROM ai_engine_settings WHERE id = TRUE');
+      return res.status(409).json({
+        error: {
+          code: 'VERSION_CONFLICT',
+          message: 'AI engine settings changed concurrently. Reload and try again.',
+          config_version: latest[0] ? Number(latest[0].config_version) : null,
+        },
+      });
+    }
+
+    // Refresh the writing instance immediately; other instances pick the
+    // change up on their next poll, without a restart.
+    aiEngineSettings.setFromRow(updatedRows[0]);
+
+    await audit(req, action === 'engine_switched' ? 'ai_engine_switched' : 'ai_engine_updated',
+      'ai_engine', null, {
+        previous_engine: before.active_engine,
+        new_engine: next.active_engine,
+        config_version: Number(updatedRows[0].config_version),
+      });
+
+    res.json({ data: serializeEngineRow(updatedRows[0]), effective_model: effectiveModel });
+  } catch (err) { next(err); }
+});
+
 // ── PUT|DELETE /organizations/:id/ai-limit ───────────────────────────────────
 router.put('/organizations/:id/ai-limit', async (req, res, next) => {
   try {

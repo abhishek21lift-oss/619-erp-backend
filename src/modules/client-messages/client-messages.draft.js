@@ -121,6 +121,7 @@ async function generateInboxDraft({ orgId, client, actor, requestId }) {
       user_id: actor?.userId ?? null,
       organization_id: orgId,
       model: result?.model,
+      provider: result?.provider ?? undefined,
       intent_type: 'inbox_draft',
       ...usage,
       latency_ms: result?.latency_ms ?? 0,

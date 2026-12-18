@@ -27,7 +27,7 @@ const crypto = require('node:crypto');
 const { z } = require('zod');
 const { startSseHeartbeat } = require('../../lib/sse-heartbeat');
 const { orgIdOf } = require('../../lib/tenant-db');
-const { isConfigured, configurationProblem } = require('../../lib/ai/config');
+const engines = require('../../lib/ai/engines');
 const logger = require('../../lib/logger');
 const { ask, historyFor, clearHistory } = require('./member-ai.service');
 
@@ -68,7 +68,7 @@ router.get('/history', async (req, res) => {
   if (refuse(req, res)) return;
   try {
     const messages = await historyFor(orgIdOf(req), req.user.id, 40);
-    res.json({ data: { messages, configured: isConfigured() } });
+    res.json({ data: { messages, configured: engines.isConfigured() } });
   } catch (err) {
     logger.error({ code: err?.code }, 'member_ai_history_read_failed');
     res.status(503).json({ error: { code: 'UNAVAILABLE', message: UNAVAILABLE } });
@@ -103,9 +103,9 @@ router.post('/chat', async (req, res) => {
 
   // A missing provider key is a configuration problem, not an outage. Say so
   // before opening a stream the member would only see fail.
-  if (!isConfigured()) {
+  if (!engines.isConfigured()) {
     return res.status(501).json({
-      error: { code: 'AI_NOT_CONFIGURED', message: configurationProblem() },
+      error: { code: 'AI_NOT_CONFIGURED', message: engines.configurationProblem() || 'AI is not configured.' },
     });
   }
 

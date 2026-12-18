@@ -139,6 +139,7 @@ async function generateDrafts({ orgId, items, studioName, actor, requestId }) {
       user_id: actor?.userId ?? null,
       organization_id: orgId,
       model: result?.model,
+      provider: result?.provider ?? undefined,
       intent_type: 'ai_ops_queue',
       ...usage,
       latency_ms: result?.latency_ms ?? 0,
