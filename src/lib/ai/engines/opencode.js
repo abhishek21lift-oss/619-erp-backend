@@ -18,8 +18,9 @@
 // shortcut: OpenCode v2 session prompt accepts only {text, metadata} and sets
 //   the model at session creation, so per-request temperature/max_tokens and
 //   a separate system role cannot be passed; system/assistant history is
-//   flattened into the prompt and sampling params are omitted. Revisit when
-//   the v2 session API accepts them.
+//   flattened into the prompt text and sampling params are omitted. Revisit
+//   when the v2 session API accepts them (buildPromptBody is the single seam;
+//   added 2026-12-18 after the dual-engine audit confirmed the schema).
 // shortcut: OpenCode's own SDK model-catalog/session calls are low-level v2
 //   client routes because the generated helper paths differ from opencode
 //   2.6.3's session API; revisit when SDK and CLI versions align.
@@ -34,6 +35,7 @@ const logger = require('../../logger');
 const engineSettings = require('../engineSettings');
 
 const DEFAULT_TIMEOUT_MS = 90_000;
+const CATALOG_TIMEOUT_MS = Math.max(1000, parseInt(process.env.AI_OPENCODE_CATALOG_TIMEOUT_MS, 10) || 20_000);
 const START_TIMEOUT_MS = parseInt(process.env.AI_OPENCODE_START_TIMEOUT_MS, 10) || 15_000;
 const MODEL_CACHE_MS = parseInt(process.env.AI_OPENCODE_MODEL_CACHE_MS, 10) || 60_000;
 function maxFallbacks(raw) {
@@ -78,12 +80,27 @@ function num(v) {
 }
 
 function numberOrNull(v) {
+  if (v === null || v === undefined || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function boundedCleanup(fn, ms = 1500) {
+  const ctrl = new AbortController();
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve().then(() => fn(ctrl.signal)).catch(() => {}),
+      new Promise((resolve) => { timer = setTimeout(() => { ctrl.abort(); resolve(); }, ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    ctrl.abort();
+  }
 }
 
 function resolveBinary(env = process.env) {
@@ -189,6 +206,19 @@ function flattenMessages(messages) {
   return parts.join('\n\n');
 }
 
+// The OpenCode v2 prompt schema takes only text + metadata; sampling params
+// and a separate system role are intentionally omitted. See protocol note above.
+function buildPromptBody(args, snapshot) {
+  return {
+    text: flattenMessages(args.messages),
+    metadata: {
+      source: 'myptstudio',
+      engine: 'opencode',
+      config_version: snapshot?.config_version ?? null,
+    },
+  };
+}
+
 function resolveModelRef(input) {
   let providerID = 'opencode';
   let modelID = '';
@@ -249,10 +279,19 @@ function normalizeModel(raw) {
   };
 }
 
+function eligibilityProblem(model, snapshot) {
+  if (!model) return 'not in catalog';
+  if (!model.enabled) return `model is ${model.status || 'disabled'}`;
+  if (model.type !== 'chat') return `model type "${model.type}" is not chat`;
+  if (model.free) return null;
+  if (snapshot.opencode_allow_paid === true && snapshot.opencode_require_free === false) return null;
+  return snapshot.opencode_allow_paid !== true
+    ? 'paid model while paid access is disabled'
+    : 'paid model while the free-only policy is enabled';
+}
+
 function isEligible(model, snapshot) {
-  if (!model || !model.enabled || model.type !== 'chat') return false;
-  if (model.free) return true;
-  return snapshot.opencode_allow_paid === true && snapshot.opencode_require_free === false;
+  return eligibilityProblem(model, snapshot) === null;
 }
 
 function policyError(snapshot) {
@@ -455,39 +494,64 @@ async function listModels({ fresh = false } = {}) {
   // catalogue finishes loading (observed ~6-9s on opencode 2.6.3). Poll briefly
   // so the first "switch to OpenCode" does not fail with NO_ELIGIBLE_MODEL.
   const freshManaged = rt.mode === 'managed' && Date.now() - (rt.startedAt || 0) < 30_000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CATALOG_TIMEOUT_MS);
   let rows = [];
   try {
     for (let attempt = 0; ; attempt += 1) {
-      const res = await client.v2.client.get({ url: '/api/model' });
+      if (controller.signal.aborted) {
+        throw engineError('OpenCode model catalogue could not be loaded', {
+          code: 'OPENCODE_CATALOG_FAILED', status: 502,
+        });
+      }
+      const res = await client.v2.client.get({ url: '/api/model', signal: controller.signal });
+      const failure = sdkFailure(
+        res, 'OpenCode model catalogue could not be loaded', 'OPENCODE_CATALOG_FAILED', 502
+      );
+      if (failure) throw failure;
       const body = res?.data;
-      const raw = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : [];
+      let raw;
+      if (Array.isArray(body)) raw = body;
+      else if (body && typeof body === 'object' && Array.isArray(body.data)) raw = body.data;
+      else {
+        throw engineError('OpenCode model catalogue returned an invalid response', {
+          code: 'OPENCODE_CATALOG_FAILED', status: 502,
+        });
+      }
       rows = raw.map(normalizeModel).filter(Boolean);
       if (rows.length || !freshManaged || attempt >= 20) break;
       await sleep(750);
     }
-  } catch {
-    logger.warn({ code: 'OPENCODE_CATALOG_FAILED' }, 'opencode_catalog_failed');
+  } catch (err) {
+    if (err?.code === 'OPENCODE_CATALOG_FAILED') {
+      logger.warn({ code: err.code, status: err.status ?? null }, 'opencode_catalog_failed');
+      throw err;
+    }
+    const info = sdkErrorInfo(err);
+    logger.warn({ code: 'OPENCODE_CATALOG_FAILED', status: info.status }, 'opencode_catalog_failed');
     throw engineError('OpenCode model catalogue could not be loaded', {
-      code: 'OPENCODE_CATALOG_FAILED', status: 502,
+      code: 'OPENCODE_CATALOG_FAILED', status: info.status || 502,
     });
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!rows.length) {
+    logger.warn({ code: 'OPENCODE_CATALOG_FAILED', reason: 'empty_catalog' }, 'opencode_catalog_failed');
+    throw engineError('OpenCode model catalogue is empty', { code: 'OPENCODE_CATALOG_FAILED', status: 502 });
   }
   modelCache = { at: Date.now(), rows };
   return rows;
 }
 
-async function resolveChain(snapshotInput) {
+function resolveChainFromCatalog(catalog, snapshotInput) {
   const snapshot = snapshotInput || engineSettings.snapshot();
   const denied = policyError(snapshot);
   if (denied) throw denied;
   const configured = snapshot.opencode_model || null;
-  let catalog;
-  try {
-    catalog = await listModels();
-  } catch (err) {
-    if (configured) return [{ model: configured, tier: 'primary' }];
-    throw err;
-  }
-  const eligible = catalog.filter((m) => isEligible(m, snapshot));
+  const models = Array.isArray(catalog) ? catalog : [];
+  // Fail closed: an unavailable/malformed catalogue must never select the
+  // configured model without confirming eligibility under the current policy.
+  const eligible = models.filter((m) => isEligible(m, snapshot));
   const buildChain = (primary, rest) => [
     { model: primary, tier: 'primary' },
     ...rest.slice(0, MAX_FALLBACKS).map((m) => ({ model: m.id, tier: 'fallback' })),
@@ -498,7 +562,7 @@ async function resolveChain(snapshotInput) {
     if (match) {
       return buildChain(match.id, eligible.filter((m) => m.id !== match.id));
     }
-    const known = catalog.find((m) => m.id === configured || m.modelID === configured);
+    const known = models.find((m) => m.id === configured || m.modelID === configured);
     logger.warn({
       configured,
       reason: known ? 'ineligible' : 'not_in_catalog',
@@ -518,6 +582,14 @@ async function resolveChain(snapshotInput) {
     });
   }
   return buildChain(eligible[0].id, eligible.slice(1));
+}
+
+async function resolveChain(snapshotInput) {
+  const snapshot = snapshotInput || engineSettings.snapshot();
+  const denied = policyError(snapshot);
+  if (denied) throw denied;
+  const catalog = await listModels();
+  return resolveChainFromCatalog(catalog, snapshot);
 }
 
 function createQueue() {
@@ -544,8 +616,11 @@ function createQueue() {
 }
 
 function mapUsage(tokens, cost) {
+  const numericCost = numberOrNull(cost);
   if (!tokens || typeof tokens !== 'object') {
-    if (Number.isFinite(cost)) return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost };
+    if (numericCost !== null) {
+      return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: numericCost };
+    }
     return null;
   }
   const input = num(tokens.input);
@@ -555,10 +630,13 @@ function mapUsage(tokens, cost) {
     completion_tokens: output,
     total_tokens: input + output,
   };
-  if (Number.isFinite(num(tokens.reasoning))) usage.reasoning_tokens = num(tokens.reasoning);
-  if (Number.isFinite(num(tokens.cache?.read))) usage.cache_read_tokens = num(tokens.cache.read);
-  if (Number.isFinite(num(tokens.cache?.write))) usage.cache_write_tokens = num(tokens.cache.write);
-  if (Number.isFinite(cost)) usage.cost = cost;
+  const reasoning = numberOrNull(tokens.reasoning);
+  if (reasoning !== null) usage.reasoning_tokens = reasoning;
+  const cacheRead = numberOrNull(tokens.cache?.read);
+  if (cacheRead !== null) usage.cache_read_tokens = cacheRead;
+  const cacheWrite = numberOrNull(tokens.cache?.write);
+  if (cacheWrite !== null) usage.cache_write_tokens = cacheWrite;
+  if (numericCost !== null) usage.cost = numericCost;
   return usage;
 }
 
@@ -568,25 +646,58 @@ function extractSessionId(res) {
 }
 
 function sdkErrorInfo(err) {
-  const status = numberOrNull(err?.response?.status) ?? numberOrNull(err?.status) ?? numberOrNull(err?.statusCode);
-  const message = err?.message || err?.error?.message || 'OpenCode request failed';
-  return { status, message: String(message).slice(0, 200) };
+  if (err === null || err === undefined) return { status: null, message: 'OpenCode request failed' };
+  if (typeof err === 'string') return { status: null, message: err.slice(0, 200) };
+  if (typeof err !== 'object') return { status: null, message: String(err).slice(0, 200) };
+  const response = err.response;
+  const status = numberOrNull(response?.status)
+    ?? numberOrNull(err.status)
+    ?? numberOrNull(err.statusCode)
+    ?? numberOrNull(err.error?.status);
+  const error = err.error;
+  const candidates = [
+    error && typeof error === 'object' ? (error.message || error._tag) : null,
+    typeof error === 'string' ? error : null,
+    typeof err.message === 'string' ? err.message : null,
+    typeof err._tag === 'string' ? err._tag : null,
+    typeof err.name === 'string' ? err.name : null,
+  ];
+  const message = candidates.find((v) => typeof v === 'string' && v.length) || 'OpenCode request failed';
+  return { status, message: message.slice(0, 200) };
 }
 
-async function interruptSession(client, sessionID) {
+// The low-level SDK resolves {error, response} on HTTP failures rather than
+// throwing; normalize both rejected calls and resolved failure envelopes.
+function sdkFailure(res, label, code, defaultStatus = 502) {
+  if (!res || typeof res !== 'object') return null;
+  const response = res.response;
+  const status = numberOrNull(response?.status) ?? numberOrNull(res.status);
+  const hasError = res.error !== undefined && res.error !== null;
+  const notOk = response?.ok === false || (status !== null && status >= 400);
+  if (!hasError && !notOk) return null;
+  const info = sdkErrorInfo(hasError ? { error: res.error, response, status } : { response, status });
+  return engineError(`${label}: ${info.message}`, {
+    code,
+    status: info.status ?? status ?? defaultStatus,
+  });
+}
+
+async function interruptSession(client, sessionID, signal) {
   try {
     await client.v2.session.client.post({
       url: '/api/session/{sessionID}/interrupt',
       path: { sessionID },
+      ...(signal ? { signal } : {}),
     });
   } catch { /* best effort */ }
 }
 
-async function deleteSession(client, sessionID) {
+async function deleteSession(client, sessionID, signal) {
   try {
     await client.v2.session.client.delete({
       url: '/api/session/{sessionID}',
       path: { sessionID },
+      ...(signal ? { signal } : {}),
     });
   } catch { /* best effort */ }
 }
@@ -602,85 +713,138 @@ async function* runSession(args, snapshot) {
     ? Number(args.timeout)
     : DEFAULT_TIMEOUT_MS;
   const model = resolveModelRef(args.model);
-  const rt = await ensureRuntime();
-  const client = await getClient(rt);
-  const permissions = buildSessionPermissions(snapshot.opencode_allowed_tools);
 
-  let sessionID = null;
-  let sse = null;
-  let timer = null;
-  let completedCleanly = false;
   const controller = new AbortController();
   let timedOut = false;
   let externalAborted = false;
-  let cleanupListener = null;
-  let onExternalAbort = null;
+  let abortReason = null;
+  let rejectAbort = null;
+  const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+  abortPromise.catch(() => {});
+  const abortErrorForState = () => (timedOut ? timeoutError(timeoutMs) : abortedError());
+  const triggerAbort = () => {
+    if (!abortReason) {
+      abortReason = abortErrorForState();
+      rejectAbort(abortReason);
+    }
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const onExternalAbort = () => {
+    externalAborted = true;
+    triggerAbort();
+  };
+  if (signal) {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+    if (signal.aborted) onExternalAbort();
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    triggerAbort();
+  }, timeoutMs);
+  const race = (promise) => Promise.race([promise, abortPromise]);
+
+  let sessionID = null;
+  let sse = null;
+  let client = null;
+  let completedCleanly = false;
+  let sawConnected = false;
+  let streamError = null;
 
   try {
+    const rt = await race(ensureRuntime());
+    client = await race(getClient(rt));
+    const permissions = buildSessionPermissions(snapshot.opencode_allowed_tools);
+
     let created;
+    const createPromise = Promise.resolve().then(() => client.v2.session.client.post({
+      url: '/api/session',
+      body: {
+        title: `mps-${start}-${crypto.randomBytes(4).toString('hex')}`,
+        agent: 'build',
+        model: { id: model.modelID, providerID: model.providerID },
+        permissions,
+      },
+      signal: controller.signal,
+    }));
+    createPromise.then((res) => {
+      if (!controller.signal.aborted) return;
+      const lateID = extractSessionId(res);
+      if (lateID && lateID !== sessionID) boundedCleanup((sig) => deleteSession(client, lateID, sig));
+    }).catch(() => {});
     try {
-      created = await client.v2.session.client.post({
-        url: '/api/session',
-        body: {
-          title: `mps-${start}-${crypto.randomBytes(4).toString('hex')}`,
-          agent: 'build',
-          model: { id: model.modelID, providerID: model.providerID },
-          permissions,
-        },
-      });
+      created = await race(createPromise);
     } catch (err) {
+      if (controller.signal.aborted) throw abortErrorForState();
+      if (err?.code === 'AI_ABORTED' || err?.code === 'TIMEOUT') throw err;
       const info = sdkErrorInfo(err);
       throw engineError(`OpenCode session could not be created: ${info.message}`, {
         code: 'OPENCODE_SESSION_FAILED', status: info.status || 502,
       });
     }
+    if (controller.signal.aborted) throw abortErrorForState();
+    const createFailure = sdkFailure(
+      created, 'OpenCode session could not be created', 'OPENCODE_SESSION_FAILED', 502
+    );
+    if (createFailure) throw createFailure;
     sessionID = extractSessionId(created);
     if (!sessionID) {
       throw engineError('OpenCode did not return a session id', { code: 'OPENCODE_SESSION_FAILED', status: 502 });
     }
     if (signal?.aborted) throw abortedError();
 
-    const abortPromise = new Promise((_, reject) => {
-      cleanupListener = () => reject(timedOut ? timeoutError(timeoutMs) : abortedError());
-      if (controller.signal.aborted) cleanupListener();
-      else controller.signal.addEventListener('abort', cleanupListener, { once: true });
-    });
-    abortPromise.catch(() => {});
-
-    if (signal) {
-      onExternalAbort = () => {
-        externalAborted = true;
-        controller.abort();
-      };
-      signal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-    timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
+    let subscription;
     try {
-      sse = await client.v2.event.subscribe({ signal: controller.signal, sseMaxRetryAttempts: 1 });
-    } catch {
-      throw engineError('OpenCode event stream could not be opened', { code: 'OPENCODE_STREAM_FAILED', status: 502 });
+      subscription = await race(Promise.resolve(client.v2.event.subscribe({
+        signal: controller.signal,
+        sseMaxRetryAttempts: 1,
+        onSseError: (err) => {
+          if (!controller.signal.aborted && !streamError) streamError = err;
+        },
+      })));
+    } catch (err) {
+      if (controller.signal.aborted) throw abortErrorForState();
+      if (err?.code === 'AI_ABORTED' || err?.code === 'TIMEOUT') throw err;
+      const info = sdkErrorInfo(err);
+      throw engineError(`OpenCode event stream could not be opened: ${info.message}`, {
+        code: 'OPENCODE_STREAM_FAILED', status: info.status || 502,
+      });
     }
+    if (controller.signal.aborted) throw abortErrorForState();
+    const streamFailure = sdkFailure(
+      subscription, 'OpenCode event stream could not be opened', 'OPENCODE_STREAM_FAILED', 502
+    );
+    if (streamFailure) throw streamFailure;
+    if (!subscription?.stream || typeof subscription.stream[Symbol.asyncIterator] !== 'function') {
+      throw engineError('OpenCode event stream could not be opened', {
+        code: 'OPENCODE_STREAM_FAILED', status: 502,
+      });
+    }
+    sse = subscription;
 
     const queue = createQueue();
     let connectedResolved = false;
     let markConnected = () => {};
     const connected = new Promise((resolve) => {
-      markConnected = () => { connectedResolved = true; resolve(); };
+      markConnected = () => {
+        if (!connectedResolved) {
+          connectedResolved = true;
+          resolve();
+        }
+      };
     });
     let sseEnded = false;
 
     (async () => {
       try {
         for await (const ev of sse.stream) {
-          if (ev?.type === 'server.connected') markConnected();
+          if (ev?.type === 'server.connected') {
+            sawConnected = true;
+            markConnected();
+          }
           queue.push(ev);
         }
-      } catch {
-        /* aborted or transport closed; handled by consumer */
+      } catch (err) {
+        if (!controller.signal.aborted && !streamError) streamError = err;
       } finally {
         sseEnded = true;
         markConnected();
@@ -701,26 +865,37 @@ async function* runSession(args, snapshot) {
     } finally {
       clearTimeout(connectTimer);
     }
+    if (controller.signal.aborted) throw abortErrorForState();
     if (externalAborted || signal?.aborted) throw abortedError();
     if (timedOut) throw timeoutError(timeoutMs);
-    if (!connectedResolved && sseEnded) {
-      throw engineError('OpenCode event stream ended before connecting', { code: 'OPENCODE_STREAM_CLOSED', status: 502 });
+    if (!sawConnected && sseEnded) {
+      if (streamError) {
+        const info = sdkErrorInfo(streamError);
+        throw engineError(`OpenCode event stream could not be opened: ${info.message}`, {
+          code: 'OPENCODE_STREAM_FAILED', status: info.status || 502,
+        });
+      }
+      throw engineError('OpenCode event stream ended before connecting', {
+        code: 'OPENCODE_STREAM_CLOSED', status: 502,
+      });
     }
 
     try {
-      await client.v2.session.client.post({
+      const promptRes = await race(client.v2.session.client.post({
         url: '/api/session/{sessionID}/prompt',
         path: { sessionID },
-        body: {
-          text: flattenMessages(args.messages),
-          metadata: {
-            source: 'myptstudio',
-            engine: 'opencode',
-            config_version: snapshot.config_version ?? null,
-          },
-        },
-      });
+        body: buildPromptBody(args, snapshot),
+        signal: controller.signal,
+      }));
+      if (controller.signal.aborted) throw abortErrorForState();
+      const promptFailure = sdkFailure(
+        promptRes, 'OpenCode prompt could not be sent', 'OPENCODE_PROMPT_FAILED', 502
+      );
+      if (promptFailure) throw promptFailure;
     } catch (err) {
+      if (controller.signal.aborted) throw abortErrorForState();
+      if (err?.code === 'AI_ABORTED' || err?.code === 'TIMEOUT') throw err;
+      if (err?.code === 'OPENCODE_PROMPT_FAILED') throw err;
       const info = sdkErrorInfo(err);
       throw engineError(`OpenCode prompt could not be sent: ${info.message}`, {
         code: 'OPENCODE_PROMPT_FAILED', status: info.status || 502,
@@ -739,6 +914,13 @@ async function* runSession(args, snapshot) {
       if (item.done) {
         if (externalAborted || signal?.aborted) throw abortedError();
         if (timedOut) throw timeoutError(timeoutMs);
+        if (failure) throw failure;
+        if (streamError) {
+          const info = sdkErrorInfo(streamError);
+          throw engineError(`OpenCode event stream ended before completion: ${info.message}`, {
+            code: 'OPENCODE_STREAM_FAILED', status: info.status || 502,
+          });
+        }
         throw engineError('OpenCode event stream ended before completion', {
           code: 'OPENCODE_STREAM_CLOSED', status: 502,
         });
@@ -754,14 +936,16 @@ async function* runSession(args, snapshot) {
         const delta = typeof ev.data?.delta === 'string' ? ev.data.delta : '';
         if (delta) yield delta;
       } else if (type === 'session.step.ended') {
-        if (ev.data?.tokens) usage = mapUsage(ev.data.tokens, Number(ev.data.cost));
-        if (Number.isFinite(Number(ev.data?.cost))) cost = Number(ev.data.cost);
+        const evCost = numberOrNull(ev.data?.cost);
+        if (ev.data?.tokens) usage = mapUsage(ev.data.tokens, evCost);
+        if (evCost !== null) cost = evCost;
         if (ev.data?.finish) finish = ev.data.finish;
       } else if (type === 'session.usage.updated') {
-        const evCost = Number(ev.data?.cost);
-        if (ev.data?.tokens) usage = mapUsage(ev.data.tokens, Number.isFinite(evCost) ? evCost : cost);
-        if (Number.isFinite(evCost)) cost = evCost;
+        const evCost = numberOrNull(ev.data?.cost);
+        if (ev.data?.tokens) usage = mapUsage(ev.data.tokens, evCost !== null ? evCost : cost);
+        if (evCost !== null) cost = evCost;
       } else if (type === 'session.execution.succeeded') {
+        failure = null;
         terminal = true;
       } else if (type === 'session.retry.scheduled') {
         const info = ev.data?.error || {};
@@ -769,7 +953,6 @@ async function* runSession(args, snapshot) {
           code: info.type || 'OPENCODE_PROVIDER_ERROR',
           status: numberOrNull(info.status) || 502,
         });
-        terminal = true;
       } else if (type === 'session.execution.failed' || type === 'session.error') {
         const info = ev.data?.error || ev.data || {};
         failure = engineError(info.message || 'OpenCode execution failed', {
@@ -793,16 +976,15 @@ async function* runSession(args, snapshot) {
       provider: 'opencode',
     };
   } finally {
-    if (timer) clearTimeout(timer);
-    if (cleanupListener) controller.signal.removeEventListener('abort', cleanupListener);
-    if (signal && onExternalAbort) signal.removeEventListener('abort', onExternalAbort);
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
     controller.abort();
     if (sse?.stream?.return) {
-      try { await sse.stream.return(); } catch { /* already closed */ }
+      await boundedCleanup(() => sse.stream.return());
     }
-    if (sessionID) {
-      if (!completedCleanly) await interruptSession(client, sessionID);
-      await deleteSession(client, sessionID);
+    if (sessionID && client) {
+      if (!completedCleanly) await boundedCleanup((sig) => interruptSession(client, sessionID, sig));
+      await boundedCleanup((sig) => deleteSession(client, sessionID, sig));
     }
   }
 }
@@ -965,6 +1147,7 @@ const _test = {
   buildChildEnv,
   buildConfigContent,
   buildSessionPermissions,
+  buildPromptBody,
   flattenMessages,
   normalizeModel,
   isFreeCost,
@@ -980,6 +1163,9 @@ module.exports = {
   configurationProblem,
   listModels,
   resolveChain,
+  resolveChainFromCatalog,
+  isEligible,
+  eligibilityProblem,
   health,
   chat,
   stream,

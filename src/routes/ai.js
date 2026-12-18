@@ -11,6 +11,7 @@ const { clientInOrg } = require('../lib/orgGuard');
 const logger     = require('../lib/logger');
 const aiConfig   = require('../lib/ai/config');
 const engines    = require('../lib/ai/engines');
+const engineSettings = require('../lib/ai/engineSettings');
 
 // The caller's organization, bound into every query as `organization_id = $x`.
 // Always a real org for the trainer these routes admit; if it were ever null
@@ -21,6 +22,21 @@ function orgParam(req) {
 }
 const { routedChat, routedStream }     = require('../lib/ai/router');
 const { models, INTENT_ROUTES }        = require('../lib/ai/models');
+
+// The stream's pre-meta fallback must describe the engine actually serving the
+// operation, never an OpenRouter model while OpenCode is active (audit F7).
+function initialStreamMeta(snapshot) {
+  if (snapshot.active_engine === 'opencode') {
+    return {
+      model: snapshot.opencode_model || null,
+      tier: 'primary',
+      used_fallback: false,
+      engine: 'opencode',
+      provider: 'opencode',
+    };
+  }
+  return { model: models.primary, tier: 'primary', used_fallback: false };
+}
 const { logUsage, getUserUsage, getModelStats } = require('../lib/ai/usage');
 const { usageFields, meteredChat } = require('../lib/ai/metering');
 const { newFenceId, buildContextBlock, neutralise } = require('../lib/ai/agent/untrustedContext');
@@ -135,7 +151,7 @@ const { extractJson } = require('../lib/ai/jsonExtract');
  *
  * @returns {Promise<object|null>} the parsed plan, or null if both attempts fail.
  */
-async function parseOrRepair({ req, intent_type, intent, system, user, raw, max_tokens, temperature = 0 }) {
+async function parseOrRepair({ req, intent_type, intent, system, user, raw, max_tokens, temperature = 0, snapshot }) {
   const parsed = extractJson(raw);
   if (parsed) return parsed;
 
@@ -145,6 +161,7 @@ async function parseOrRepair({ req, intent_type, intent, system, user, raw, max_
       intent,
       temperature,
       max_tokens,
+      snapshot,
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },
@@ -709,6 +726,7 @@ router.post('/chat', auth, requireConfigured, async (req, res) => {
   const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
 
   try {
+    const operationSnapshot = engineSettings.snapshot();
     // Resolve or create conversation
     if (!convId) {
       const title = message.slice(0, 60).trim();
@@ -874,7 +892,7 @@ router.post('/chat', auth, requireConfigured, async (req, res) => {
     // usage was logged as zero prompt tokens and an estimated completion.
     let chatMeta = null;
     try {
-      const it = routedStream({ intent: 'chat', messages, temperature: 0.75, max_tokens: 1024, signal: clientAbort.signal })[Symbol.asyncIterator]();
+      const it = routedStream({ intent: 'chat', messages, temperature: 0.75, max_tokens: 1024, signal: clientAbort.signal, snapshot: operationSnapshot })[Symbol.asyncIterator]();
       let step;
       while (!(step = await it.next()).done) {
         const chunk = step.value;
@@ -1098,6 +1116,7 @@ router.get('/workout/context/:client_id', auth, requireTrainer, async (req, res)
 });
 
 router.post('/workout/generate', auth, requireTrainer, requireConfigured, async (req, res) => {
+  const operationSnapshot = engineSettings.snapshot();
   const { client_id } = req.body || {};
   if (!client_id) return res.status(400).json({ error: 'client_id is required' });
 
@@ -1593,7 +1612,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
 
   try {
     let fullContent = '';
-    let streamMeta  = { model: models.primary, tier: 'primary', used_fallback: false };
+    let streamMeta  = initialStreamMeta(operationSnapshot);
 
     const it = routedStream({
       intent:      'workout',
@@ -1604,6 +1623,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
       temperature: 0.6,
       max_tokens:  8000,
       signal:      clientAbort.signal,
+      snapshot:    operationSnapshot,
     })[Symbol.asyncIterator]();
 
     let step;
@@ -1633,6 +1653,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
       user: userPromptText,
       raw: fullContent,
       max_tokens: 8000,
+      snapshot: operationSnapshot,
     });
     if (!plan) {
       send({ type: 'error', message: 'Could not parse AI response as JSON' });
@@ -1689,6 +1710,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
           intent: 'workout',
           temperature: 0.2,      // correction, not invention
           max_tokens: 8000,
+          snapshot: operationSnapshot,
           messages: [
             { role: 'system', content: buildWorkoutSystemPrompt() },
             { role: 'user', content: userPromptText },
@@ -1748,6 +1770,7 @@ router.post('/workout/generate', auth, requireTrainer, requireConfigured, async 
         intent: 'workout',
         temperature: 0.3,
         max_tokens: 900,
+        snapshot: operationSnapshot,
         messages: [
           { role: 'system', content: CRITIC_SYSTEM_PROMPT },
           {
@@ -1958,6 +1981,7 @@ function dietPlanNeedsWork(plan) {
 }
 
 router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
+  const operationSnapshot = engineSettings.snapshot();
   const { client_id } = req.body || {};
   if (!client_id) return res.status(400).json({ error: 'client_id is required' });
 
@@ -2131,7 +2155,7 @@ router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
 
   try {
     let fullContent = '';
-    let streamMeta  = { model: models.primary, tier: 'primary', used_fallback: false };
+    let streamMeta  = initialStreamMeta(operationSnapshot);
 
     const it = routedStream({
       intent:      'diet',
@@ -2148,6 +2172,7 @@ router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
       // out of budget mid-object before ever reaching the closing brace.
       max_tokens:  18000,
       signal:      clientAbort.signal,
+      snapshot:    operationSnapshot,
     })[Symbol.asyncIterator]();
 
     let step;
@@ -2176,6 +2201,7 @@ router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
       user: userPromptText,
       raw: fullContent,
       max_tokens: 18000,
+      snapshot: operationSnapshot,
     });
     if (!plan) {
       send({ type: 'error', message: 'Could not parse AI response as JSON' });
@@ -2225,6 +2251,7 @@ router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
           intent: 'diet',
           temperature: 0.2,      // correction, not invention
           max_tokens: 18000,
+          snapshot: operationSnapshot,
           messages: [
             { role: 'system', content: buildDietSystemPrompt(dietPromptOptions) },
             { role: 'user', content: userPromptText },
@@ -2347,6 +2374,7 @@ router.post('/diet/generate', auth, requireConfigured, async (req, res) => {
    POST /api/ai/progress/analyze
    ═══════════════════════════════════════════════════════════════════════════ */
 router.post('/progress/analyze', auth, requireTrainer, requireConfigured, async (req, res) => {
+  const operationSnapshot = engineSettings.snapshot();
   const { client_id } = req.body || {};
   if (!client_id) return res.status(400).json({ error: 'client_id is required' });
 
@@ -2474,7 +2502,7 @@ router.post('/progress/analyze', auth, requireTrainer, requireConfigured, async 
     const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
 
     let fullContent = '';
-    let streamMeta  = { model: models.primary, tier: 'primary', used_fallback: false };
+    let streamMeta  = initialStreamMeta(operationSnapshot);
 
     const it = routedStream({
       intent:      'progress',
@@ -2485,6 +2513,7 @@ router.post('/progress/analyze', auth, requireTrainer, requireConfigured, async 
       temperature: 0.4,
       max_tokens:  4000,
       signal:      clientAbort.signal,
+      snapshot:    operationSnapshot,
     })[Symbol.asyncIterator]();
 
     let step;
@@ -2553,6 +2582,7 @@ router.post('/progress/analyze', auth, requireTrainer, requireConfigured, async 
    POST /api/ai/fitness-testing/analyze
    ═══════════════════════════════════════════════════════════════════════════ */
 router.post('/fitness-testing/analyze', auth, requireConfigured, async (req, res) => {
+  const operationSnapshot = engineSettings.snapshot();
   const { assessment_id } = req.body || {};
   if (!assessment_id) return res.status(400).json({ error: 'assessment_id is required' });
 
@@ -2632,7 +2662,7 @@ router.post('/fitness-testing/analyze', auth, requireConfigured, async (req, res
     const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
 
     let fullContent = '';
-    let streamMeta  = { model: models.primary, tier: 'primary', used_fallback: false };
+    let streamMeta  = initialStreamMeta(operationSnapshot);
 
     const it = routedStream({
       intent:      'assessment',
@@ -2643,6 +2673,7 @@ router.post('/fitness-testing/analyze', auth, requireConfigured, async (req, res
       temperature: 0.4,
       max_tokens:  4000,
       signal:      clientAbort.signal,
+      snapshot:    operationSnapshot,
     })[Symbol.asyncIterator]();
 
     let step;
@@ -2715,6 +2746,7 @@ router.post('/fitness-testing/analyze', auth, requireConfigured, async (req, res
 const postureStringList = (v, cap = 30) => (Array.isArray(v) ? v.slice(0, cap).map((x) => String(x).slice(0, 120)) : []);
 
 router.post('/posture/analyze', auth, requireTrainer, requireConfigured, async (req, res) => {
+  const operationSnapshot = engineSettings.snapshot();
   const { client_id, observations, muscle_imbalances, trainer_notes } = req.body || {};
   if (!client_id) return res.status(400).json({ error: 'client_id is required' });
 
@@ -2781,7 +2813,7 @@ router.post('/posture/analyze', auth, requireTrainer, requireConfigured, async (
     const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
 
     let fullContent = '';
-    let streamMeta = { model: models.primary, tier: 'primary', used_fallback: false };
+    let streamMeta = initialStreamMeta(operationSnapshot);
 
     const it = routedStream({
       intent: 'assessment',
@@ -2792,6 +2824,7 @@ router.post('/posture/analyze', auth, requireTrainer, requireConfigured, async (
       temperature: 0.4,
       max_tokens: 4000,
       signal: clientAbort.signal,
+      snapshot: operationSnapshot,
     })[Symbol.asyncIterator]();
 
     let step;
@@ -2870,6 +2903,7 @@ router.post('/business/insights', auth, requireTrainer, requireConfigured, async
   }
 
   try {
+    const operationSnapshot = engineSettings.snapshot();
     // Canonical business data: ONE source of truth via the Metric Engine.
     // (Previously six hand-rolled queries that disagreed with /api/reports on
     // revenue/dues/renewals. The LLM prompt shape below is unchanged so models
@@ -2982,6 +3016,7 @@ router.post('/business/insights', auth, requireTrainer, requireConfigured, async
       ],
       temperature: 0.4,
       max_tokens:  8000,
+      snapshot:    operationSnapshot,
     });
 
     const insights = extractJson(result.content);
@@ -3042,6 +3077,7 @@ const shortStrings = (value) => (Array.isArray(value)
 
 router.post('/business/churn', auth, requireTrainer, requireConfigured, async (req, res) => {
   try {
+    const operationSnapshot = engineSettings.snapshot();
     const list = await buildChurnList(orgParam(req));
 
     // Nothing flagged: narrating an empty list invents trends and costs a call.
@@ -3080,6 +3116,7 @@ router.post('/business/churn', auth, requireTrainer, requireConfigured, async (r
 
     const result = await routedChat({
       intent: 'business',
+      snapshot: operationSnapshot,
       messages: [
         { role: 'system', content: CHURN_SYSTEM_PROMPT },
         { role: 'user',   content: `Write the churn briefing from this payload only:\n\n${JSON.stringify(payload, null, 2)}` },
@@ -3355,9 +3392,11 @@ router.post('/test', auth, requireTrainer, requireConfigured, async (req, res) =
   const prompt = bare ? 'Say "MY PT STUDIO AI is ready" and nothing else.' : body.prompt;
 
   try {
+    const operationSnapshot = engineSettings.snapshot();
     const metered = meteredChat(req, intent, routedChat);
     const result = await metered({
       intent,
+      snapshot: operationSnapshot,
       messages: [{ role: 'user', content: prompt }],
       max_tokens: 50,
       temperature: 0,

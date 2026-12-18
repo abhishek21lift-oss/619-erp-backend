@@ -184,3 +184,41 @@ describe('OpenCode path', () => {
     expect(streamCompletion).not.toHaveBeenCalled();
   });
 });
+
+describe('operation-scoped snapshot argument', () => {
+  it('uses an explicit operation snapshot instead of re-reading the cache', async () => {
+    engineSettings._setCache({ active_engine: 'opencode', opencode_policy_ack: true });
+    const operationSnapshot = Object.freeze({
+      active_engine: 'openrouter', config_version: 2,
+      opencode_model: null, opencode_allowed_tools: [],
+      opencode_require_free: true, opencode_allow_paid: false,
+      opencode_policy_ack: false,
+    });
+    chatCompletion.mockResolvedValueOnce({ content: 'ok', model: 'vendor/p', usage: {}, latency_ms: 1 });
+
+    const res = await routedChat({ intent: 'chat', messages: [], snapshot: operationSnapshot });
+
+    expect(res).toMatchObject({ content: 'ok', engine: 'openrouter' });
+    expect(chatCompletion).toHaveBeenCalledTimes(1);
+    expect(opencode.chat).not.toHaveBeenCalled();
+  });
+
+  it('streams with an explicit operation snapshot instead of re-reading the cache', async () => {
+    engineSettings._setCache({ active_engine: 'opencode', opencode_policy_ack: true });
+    const operationSnapshot = Object.freeze({
+      active_engine: 'openrouter', config_version: 2,
+      opencode_model: null, opencode_allowed_tools: [],
+      opencode_require_free: true, opencode_allow_paid: false,
+      opencode_policy_ack: false,
+    });
+    streamCompletion.mockReturnValueOnce(okGen(['x'], { model: 'vendor/p', usage: {} }));
+
+    const { chunks, meta } = await drain(routedStream({
+      intent: 'chat', messages: [], snapshot: operationSnapshot, fallbackNotice: false,
+    }));
+
+    expect(chunks).toEqual(['x']);
+    expect(meta).toMatchObject({ engine: 'openrouter' });
+    expect(opencode.stream).not.toHaveBeenCalled();
+  });
+});

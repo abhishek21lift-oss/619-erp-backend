@@ -465,20 +465,29 @@ const RULES = [
 
   {
     id: 'ai.gateway_down',
-    title: 'The AI gateway is not serving, so AI is down whichever model is configured',
+    title: 'The active AI engine is not serving, so AI is down whichever model is configured',
     severity: 'critical',
     // The misdiagnosis this prevents: AI is failing, so somebody changes the
-    // model routing. Every request goes through the one gateway; if it is not
-    // serving, no routing change can help.
+    // model routing. Every request goes through the active engine; if it is
+    // not serving, no routing change can help.
     conclusion:
-      'FreeLLMAPI itself is unreachable, not live, or has no serviceable upstream, and AI requests '
-      + 'from this platform are failing with it. The problem is the gateway (its container, its '
-      + 'provider keys, or the network to it), not the model choice — changing routing will not help.',
+      'FreeLLMAPI or the active OpenCode runtime is unreachable, not live, or has no serviceable '
+      + 'upstream/model, and AI requests from this platform are failing with it. The problem is the '
+      + 'active engine (its container/runtime, provider keys, or model eligibility), not the model '
+      + 'choice — changing routing will not help.',
     triggers: [
       {
         key: 'gateway_critical',
-        describe: (c) => `FreeLLMAPI is critical: ${c.freellmapi?.reason ?? 'no reason given'}`,
-        test: (c) => statusIs(c, 'freellmapi', 'critical'),
+        describe: (c) => (val(c, 'ai', 'gateway.kind') === 'opencode'
+          ? `OpenCode runtime is critical: ${val(c, 'ai', 'gateway.reason') ?? c.ai?.reason ?? 'no reason given'}`
+          : `FreeLLMAPI is critical: ${c.freellmapi?.reason ?? 'no reason given'}`),
+        test: (c) => {
+          if (val(c, 'ai', 'gateway.kind') === 'opencode') {
+            const s = val(c, 'ai', 'gateway.status');
+            return s === null ? null : s === 'critical';
+          }
+          return statusIs(c, 'freellmapi', 'critical');
+        },
       },
       {
         key: 'ai_affected',
@@ -511,13 +520,13 @@ const RULES = [
 
   {
     id: 'ai.configured_model_unavailable',
-    title: 'A model the routing depends on cannot be served by the gateway',
+    title: 'A model the routing depends on cannot be served by the active engine',
     severity: 'warning',
     conclusion:
-      'FreeLLMAPI is serving, but a model named by the primary, secondary or fallback tier is '
-      + 'missing from its catalog or marked unavailable. Requests for that tier will fall back or '
-      + 'fail. Fix the routing (Control Centre → AI routing) or that model\'s provider key in '
-      + 'FreeLLMAPI; restarting anything will not help.',
+      'The active AI engine is serving, but a model named by the routing is missing from its '
+      + 'catalog or marked unavailable. Requests for that tier will fall back or fail. Fix the '
+      + 'routing (Control Centre → AI routing or AI engine/model settings) or that model\'s '
+      + 'availability in the engine; restarting anything will not help.',
     triggers: [
       {
         key: 'configured_model_unservable',
@@ -534,8 +543,16 @@ const RULES = [
       },
       {
         key: 'gateway_serving',
-        describe: () => 'FreeLLMAPI itself is up, so the gateway is not the cause',
-        test: (c) => statusIs(c, 'freellmapi', 'healthy', 'degraded', 'warning'),
+        describe: (c) => (val(c, 'ai', 'gateway.kind') === 'opencode'
+          ? 'the active OpenCode engine is serving, so the runtime is not the cause'
+          : 'FreeLLMAPI itself is up, so the gateway is not the cause'),
+        test: (c) => {
+          const freellmapi = statusIs(c, 'freellmapi', 'healthy', 'degraded', 'warning');
+          if (freellmapi !== null) return freellmapi;
+          if (val(c, 'ai', 'gateway.kind') !== 'opencode') return null;
+          const status = val(c, 'ai', 'gateway.status');
+          return status === null ? null : ['healthy', 'warning', 'degraded'].includes(status);
+        },
       },
     ],
     corroborating: [

@@ -233,18 +233,23 @@ and `routes/diet.js`. Not modified.
    privacy policy or commercial eligibility automatically.
 2. **OpenCode v2 protocol limits.** Session creation fixes the model; prompt
    accepts `{text, metadata}` only. System/assistant turns are flattened into
-   the prompt and per-request `temperature`/`max_tokens` are not passed. The
-   SDK is called through low-level v2 routes where generated helper paths differ
-   from opencode 2.6.3. Usage uses the last reported step/total usage event
-   rather than summing per-step deltas. Marked as `shortcut:` in
-   `lib/ai/engines/opencode.js`.
+   the prompt and per-request `temperature`/`max_tokens` are not passed.
+   `buildPromptBody` is the single seam if the v2 session API later accepts
+   sampling params or a system role (`shortcut:` in
+   `lib/ai/engines/opencode.js`). The SDK is called through low-level v2 routes
+   where generated helper paths differ from opencode 2.6.3. Usage uses the last
+   reported step/total usage event rather than summing per-step deltas, and
+   missing/null usage fields map to null instead of zero.
 3. **Streaming fallback after partial output** appends a backup notice and the
    same-engine fallback stream, preserving existing OpenRouter router behavior.
-4. **Diagnostic-only gateway probe.** `lib/ai/gateway.js` (Command Center
-   gateway health/freellmapi card, and `aiGateway` diagnostics) still probes
-   `AI_BASE_URL` for monitoring; it is not a generation path. When OpenCode is
-   active, that card describes the OpenRouter-compatible gateway host, not the
-   OpenCode runtime (see `/api/platform/ai/engine/health` for the latter).
+4. **Diagnostic-only gateway probe is engine-aware.** `lib/ai/gateway.js`
+   remains the OpenRouter-compatible `AI_BASE_URL` probe for diagnostics. When
+   OpenCode is the active engine, the Command Center AI card, AI model
+   inventory, `ai.test` diagnosis, Guardian AI rules, `ai.gateway.check`, and
+   the FreeLLMAPI card derive their state from the OpenCode adapter (`/api/info`
+   + `/api/model` + policy eligibility) and never probe `AI_BASE_URL`; the
+   FreeLLMAPI card reports expected-unavailable while OpenCode serves traffic.
+   OpenRouter active keeps the existing FreeLLMAPI/custom-gateway probes.
 5. **OpenRouter routing settings** (`/api/platform/ai/routing`, `lib/ai/models.js`)
    apply only when OpenRouter is the active engine; OpenCode model selection is
    the engine panel model picker/policy.

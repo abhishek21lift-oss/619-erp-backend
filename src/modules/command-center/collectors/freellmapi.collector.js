@@ -26,6 +26,7 @@
 
 const { result, unavailable } = require('../registry');
 const gateway = require('../../../lib/ai/gateway');
+const engineSettings = require('../../../lib/ai/engineSettings');
 const observations = require('../../../lib/ai/observations');
 const { models: aiModels } = require('../../../lib/ai/models');
 
@@ -152,6 +153,12 @@ function buildData(p) {
 }
 
 async function collect() {
+  const snapshot = engineSettings.snapshot();
+  if (snapshot.active_engine === 'opencode') {
+    // OpenCode serves requests exclusively: AI_BASE_URL is not in the request
+    // path, so probing FreeLLMAPI here would page on a dormant dependency.
+    return unavailable(NAME, 'OpenCode is the active AI engine; FreeLLMAPI is not in the request path', true);
+  }
   const p = await gateway.probe();
   const verdict = gateway.grade(p);
   const data = buildData(p);

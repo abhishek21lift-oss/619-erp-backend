@@ -5,6 +5,7 @@
 jest.mock('../db/pool', () => ({ query: jest.fn(async () => ({ rows: [] })) }));
 
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const opencode = require('../lib/ai/engines/opencode');
@@ -228,5 +229,470 @@ http.createServer((req, res) => {
   it('resolveChain refuses when policy is not acknowledged', async () => {
     await expect(opencode.resolveChain({ opencode_policy_ack: false }))
       .rejects.toMatchObject({ code: 'OPENCODE_POLICY_NOT_ACKNOWLEDGED' });
+  });
+});
+
+
+describe('dual-engine audit regressions: F1/F2/F3/F6/F9', () => {
+  const ENV_KEYS = ['OPENCODE_BASE_URL', 'OPENCODE_PASSWORD', 'OPENCODE_BIN'];
+  const saved = {};
+  let fake = null;
+
+  beforeAll(() => {
+    for (const k of ENV_KEYS) saved[k] = process.env[k];
+  });
+
+  afterAll(() => {
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  beforeEach(() => {
+    fake = null;
+    _test._reset();
+    engineSettings._setCache({ active_engine: 'opencode', opencode_policy_ack: true });
+  });
+
+  afterEach(async () => {
+    await opencode.stop();
+    _test._reset();
+    engineSettings._setCache(null);
+    if (fake) {
+      await fake.close();
+      fake = null;
+    }
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  async function useServer(handler) {
+    const sockets = new Set();
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        Promise.resolve(handler(req, res, body, sockets)).catch(() => {
+          if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
+          if (!res.writableEnded) res.end('{"error":"test handler failed"}');
+        });
+      });
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    fake = {
+      url: `http://127.0.0.1:${server.address().port}`,
+      close: () => new Promise((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
+    };
+    process.env.OPENCODE_BASE_URL = fake.url;
+    process.env.OPENCODE_PASSWORD = 'pw';
+    delete process.env.OPENCODE_BIN;
+    return fake;
+  }
+
+  function sendJson(res, status, payload) {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  }
+
+  function sseHeaders(res) {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
+  }
+
+  function writeEvent(res, event) {
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  }
+
+  const modelsBody = {
+    location: 'test',
+    data: [{
+      providerID: 'mock', modelID: 'free-model', name: 'Free', type: 'chat', status: 'active',
+      enabled: true, cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+    }],
+  };
+
+  it('F1: catalogue HTTP error, malformed JSON and empty list fail closed and are never cached', async () => {
+    let respond = () => ({ status: 500, body: { error: 'catalog down' } });
+    let calls = 0;
+    await useServer((req, res) => {
+      if (req.url === '/api/model') {
+        calls += 1;
+        const out = respond();
+        sendJson(res, out.status, out.body);
+        return;
+      }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+    const snapshot = {
+      opencode_policy_ack: true,
+      opencode_require_free: true,
+      opencode_allow_paid: false,
+      opencode_model: 'mock/paid-model',
+    };
+
+    await expect(opencode.resolveChain(snapshot)).rejects.toMatchObject({
+      code: 'OPENCODE_CATALOG_FAILED', status: 500,
+    });
+    respond = () => ({ status: 200, body: { location: 'test', unexpected: [] } });
+    await expect(opencode.resolveChain(snapshot)).rejects.toMatchObject({ code: 'OPENCODE_CATALOG_FAILED' });
+    respond = () => ({ status: 200, body: { location: 'test', data: [] } });
+    await expect(opencode.resolveChain(snapshot)).rejects.toMatchObject({ code: 'OPENCODE_CATALOG_FAILED' });
+    expect(calls).toBe(3);
+
+    respond = () => ({ status: 200, body: modelsBody });
+    const chain = await opencode.resolveChain(snapshot);
+    expect(chain.map((c) => c.model)).toEqual(['mock/free-model']);
+    expect(calls).toBe(4);
+  });
+
+  it('F1: a paid catalogue is ineligible under the free-only policy', async () => {
+    await useServer((req, res) => {
+      if (req.url === '/api/model') {
+        sendJson(res, 200, {
+          location: 'test',
+          data: [{
+            providerID: 'mock', modelID: 'paid-model', type: 'chat', status: 'active',
+            cost: [{ input: 0.1, output: 0.2 }],
+          }],
+        });
+        return;
+      }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+    await expect(opencode.resolveChain({
+      opencode_policy_ack: true,
+      opencode_require_free: true,
+      opencode_allow_paid: false,
+      opencode_model: 'mock/paid-model',
+    })).rejects.toMatchObject({ code: 'NO_ELIGIBLE_MODEL', status: 503 });
+  });
+
+  it('F2: retry.scheduled is transient and a later success completes the request', async () => {
+    let eventRes = null;
+    await useServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/event') {
+        sseHeaders(res);
+        eventRes = res;
+        writeEvent(res, { type: 'server.connected' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session') {
+        sendJson(res, 200, { id: 'sess-1' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session/sess-1/prompt') {
+        sendJson(res, 200, {});
+        writeEvent(eventRes, {
+          type: 'session.retry.scheduled',
+          data: { sessionID: 'sess-1', error: { message: 'rate limited', type: 'RateLimit', status: 429 } },
+        });
+        writeEvent(eventRes, {
+          type: 'session.step.started',
+          data: { sessionID: 'sess-1', model: { providerID: 'mock', id: 'free-model' } },
+        });
+        writeEvent(eventRes, { type: 'session.text.delta', data: { sessionID: 'sess-1', delta: 'OK' } });
+        writeEvent(eventRes, {
+          type: 'session.step.ended',
+          data: { sessionID: 'sess-1', tokens: { input: 5, output: 2 }, cost: 0, finish: 'stop' },
+        });
+        writeEvent(eventRes, { type: 'session.execution.succeeded', data: { sessionID: 'sess-1' } });
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/interrupt')) { sendJson(res, 200, {}); return; }
+      if (req.method === 'DELETE' && req.url === '/api/session/sess-1') { sendJson(res, 200, {}); return; }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+
+    const out = await opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+    });
+    expect(out.content).toBe('OK');
+    expect(out.model).toBe('mock/free-model');
+    expect(out.usage).toMatchObject({ prompt_tokens: 5, completion_tokens: 2, total_tokens: 7, cost: 0 });
+  });
+
+  it('F2: a pending retry failure is surfaced if the stream closes before recovery', async () => {
+    let eventRes = null;
+    await useServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/event') {
+        sseHeaders(res);
+        eventRes = res;
+        writeEvent(res, { type: 'server.connected' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session') {
+        sendJson(res, 200, { id: 'sess-2' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session/sess-2/prompt') {
+        sendJson(res, 200, {});
+        writeEvent(eventRes, {
+          type: 'session.retry.scheduled',
+          data: { sessionID: 'sess-2', error: { message: 'still rate limited', type: 'RateLimit', status: 429 } },
+        });
+        eventRes.end();
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/interrupt')) { sendJson(res, 200, {}); return; }
+      if (req.method === 'DELETE' && req.url === '/api/session/sess-2') { sendJson(res, 200, {}); return; }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+    })).rejects.toMatchObject({ code: 'RateLimit', status: 429 });
+  });
+
+  it('F3: create/prompt/SSE HTTP failures are reported immediately with status and message', async () => {
+    let mode = 'create';
+    let promptCalls = 0;
+    let deleteCalls = 0;
+    await useServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/event') {
+        if (mode === 'sse') {
+          sendJson(res, 401, { _tag: 'UnauthorizedError', message: 'Authentication required' });
+          return;
+        }
+        sseHeaders(res);
+        writeEvent(res, { type: 'server.connected' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session') {
+        if (mode === 'create') {
+          sendJson(res, 400, { _tag: 'BadRequest', message: 'bad model' });
+          return;
+        }
+        sendJson(res, 200, { id: 'sess-3' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session/sess-3/prompt') {
+        promptCalls += 1;
+        sendJson(res, 400, { _tag: 'BadRequest', message: 'bad prompt' });
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/interrupt')) { sendJson(res, 200, {}); return; }
+      if (req.method === 'DELETE' && req.url === '/api/session/sess-3') {
+        deleteCalls += 1;
+        sendJson(res, 200, {});
+        return;
+      }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+    })).rejects.toMatchObject({
+      code: 'OPENCODE_SESSION_FAILED', status: 400, message: expect.stringContaining('bad model'),
+    });
+    expect(promptCalls).toBe(0);
+
+    mode = 'prompt';
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+    })).rejects.toMatchObject({
+      code: 'OPENCODE_PROMPT_FAILED', status: 400, message: expect.stringContaining('bad prompt'),
+    });
+    expect(promptCalls).toBe(1);
+    expect(deleteCalls).toBe(1);
+
+    mode = 'sse';
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+    })).rejects.toMatchObject({
+      code: 'OPENCODE_STREAM_FAILED', message: expect.stringContaining('401'),
+    });
+    expect(promptCalls).toBe(1);
+  });
+
+  it('F3: a hanging session create is bounded by the request deadline', async () => {
+    await useServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/api/session') return; // never answers
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+    const started = Date.now();
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 120,
+    })).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('F3: a hanging prompt times out and aborting externally rejects as AI_ABORTED', async () => {
+    await useServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/event') {
+        sseHeaders(res);
+        writeEvent(res, { type: 'server.connected' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session') {
+        sendJson(res, 200, { id: 'sess-4' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session/sess-4/prompt') return; // never answers
+      if (req.method === 'POST' && req.url.endsWith('/interrupt')) { sendJson(res, 200, {}); return; }
+      if (req.method === 'DELETE' && req.url === '/api/session/sess-4') { sendJson(res, 200, {}); return; }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+
+    let started = Date.now();
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 120,
+    })).rejects.toMatchObject({ code: 'TIMEOUT' });
+    expect(Date.now() - started).toBeLessThan(1500);
+
+    const controller = new AbortController();
+    started = Date.now();
+    const pending = opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 80);
+    await expect(pending).rejects.toMatchObject({ code: 'AI_ABORTED' });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('F3: cleanup requests are time-bounded when session deletion hangs', async () => {
+    let deleteCalls = 0;
+    await useServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/api/event') {
+        sseHeaders(res);
+        writeEvent(res, { type: 'server.connected' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session') {
+        sendJson(res, 200, { id: 'sess-5' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session/sess-5/prompt') {
+        sendJson(res, 400, { _tag: 'BadRequest', message: 'bad prompt' });
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/interrupt')) { sendJson(res, 200, {}); return; }
+      if (req.method === 'DELETE' && req.url === '/api/session/sess-5') {
+        deleteCalls += 1;
+        return; // never answers; boundedCleanup must release the caller
+      }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+    const started = Date.now();
+    await expect(opencode.chat({
+      model: 'mock/free-model',
+      messages: [{ role: 'user', content: 'hi' }],
+      timeout: 5000,
+    })).rejects.toMatchObject({ code: 'OPENCODE_PROMPT_FAILED', status: 400 });
+    const elapsed = Date.now() - started;
+    expect(deleteCalls).toBe(1);
+    expect(elapsed).toBeGreaterThanOrEqual(1300);
+    expect(elapsed).toBeLessThan(3500);
+  });
+
+  it('F6: optional token fields are omitted when absent and zero is preserved when explicit', () => {
+    expect(_test.mapUsage({ input: 10, output: 5 }, 0)).toEqual({
+      prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0,
+    });
+    expect(_test.mapUsage({ input: 10, output: 5, reasoning: null, cache: {} }, null)).toEqual({
+      prompt_tokens: 10, completion_tokens: 5, total_tokens: 15,
+    });
+    const explicitZero = _test.mapUsage({ input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }, null);
+    expect(explicitZero).toEqual({
+      prompt_tokens: 1, completion_tokens: 2, total_tokens: 3,
+      reasoning_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+    });
+    expect('cost' in explicitZero).toBe(false);
+  });
+
+  it('F9: prompt body carries only text + metadata and flattens system turns', () => {
+    const body = _test.buildPromptBody({
+      messages: [
+        { role: 'system', content: 'Be safe.' },
+        { role: 'user', content: 'Hi' },
+        { role: 'assistant', content: 'Hello' },
+      ],
+      temperature: 0.4,
+      max_tokens: 32,
+    }, { config_version: 7 });
+    expect(Object.keys(body).sort()).toEqual(['metadata', 'text']);
+    expect(body.metadata).toEqual({ source: 'myptstudio', engine: 'opencode', config_version: 7 });
+    expect(body.text).toBe('System instructions:\nBe safe.\n\nUser:\nHi\n\nAssistant:\nHello');
+    expect(JSON.stringify(body)).not.toMatch(/temperature|max_tokens/);
+    expect(body.system).toBeUndefined();
+  });
+
+  it('F9: the live prompt request omits sampling params and system role by protocol design', async () => {
+    let capturedBody = null;
+    let eventRes = null;
+    await useServer((req, res, rawBody) => {
+      if (req.method === 'GET' && req.url === '/api/event') {
+        sseHeaders(res);
+        eventRes = res;
+        writeEvent(res, { type: 'server.connected' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session') {
+        sendJson(res, 200, { id: 'sess-6' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/session/sess-6/prompt') {
+        capturedBody = JSON.parse(rawBody);
+        sendJson(res, 200, {});
+        writeEvent(eventRes, {
+          type: 'session.step.started',
+          data: { sessionID: 'sess-6', model: { providerID: 'mock', id: 'free-model' } },
+        });
+        writeEvent(eventRes, { type: 'session.text.delta', data: { sessionID: 'sess-6', delta: 'done' } });
+        writeEvent(eventRes, { type: 'session.execution.succeeded', data: { sessionID: 'sess-6' } });
+        return;
+      }
+      if (req.method === 'POST' && req.url.endsWith('/interrupt')) { sendJson(res, 200, {}); return; }
+      if (req.method === 'DELETE' && req.url === '/api/session/sess-6') { sendJson(res, 200, {}); return; }
+      sendJson(res, 404, { _tag: 'NotFoundError' });
+    });
+    engineSettings._setCache({ active_engine: 'opencode', opencode_policy_ack: true, config_version: 7 });
+
+    const out = await opencode.chat({
+      model: 'mock/free-model',
+      messages: [
+        { role: 'system', content: 'System rule' },
+        { role: 'user', content: 'Question' },
+      ],
+      temperature: 0.4,
+      max_tokens: 32,
+      timeout: 5000,
+    });
+    expect(out.content).toBe('done');
+    expect(Object.keys(capturedBody).sort()).toEqual(['metadata', 'text']);
+    expect(capturedBody.metadata).toEqual({ source: 'myptstudio', engine: 'opencode', config_version: 7 });
+    expect(capturedBody.text).toContain('System instructions:\nSystem rule');
+    expect(capturedBody.temperature).toBeUndefined();
+    expect(capturedBody.max_tokens).toBeUndefined();
+    expect(capturedBody.system).toBeUndefined();
   });
 });

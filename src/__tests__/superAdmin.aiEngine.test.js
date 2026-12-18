@@ -2,7 +2,11 @@
 // Exclusive dual-engine platform endpoints: optimistic concurrency, policy
 // acknowledgment, readiness gating, audit trail and stale-cache fallback.
 
-jest.mock('../db/pool', () => ({ query: jest.fn() }));
+jest.mock('../db/pool', () => {
+  const query = jest.fn();
+  const client = { query: (...args) => query(...args), release: jest.fn() };
+  return { query, connect: jest.fn(async () => client) };
+});
 jest.mock('../lib/fileStorage', () => ({ saveFile: jest.fn() }));
 jest.mock('../middleware/auth', () => ({
   auth: (req, _res, next) => { req.user = { id: 'op-1', name: 'Owner', role: 'super_admin' }; next(); },
@@ -255,15 +259,33 @@ describe('GET /ai/engine/models', () => {
       { engine: 'opencode', id: 'p/paid', providerID: 'p', modelID: 'paid', provider: 'opencode', name: 'Paid', free: false, enabled: true, type: 'chat' },
     ]);
     pool.query
-      .mockResolvedValueOnce({ rows: [ROW] })
-      .mockResolvedValueOnce({ rows: [] });
+      .mockResolvedValueOnce({ rows: [ROW] }) // settings read
+      .mockResolvedValueOnce({}) // BEGIN
+      .mockResolvedValueOnce({ rows: [{}] }) // per-engine advisory lock
+      .mockResolvedValueOnce({ rowCount: 2 }) // atomic cache replace
+      .mockResolvedValueOnce({}); // COMMIT
 
     const res = await request(app()).get('/api/super-admin/ai/engine/models?engine=opencode&refresh=1');
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ engine: 'opencode', stale: false });
     expect(res.body.data.models.map((m) => [m.id, m.eligible])).toEqual([['p/free', true], ['p/paid', false]]);
     expect(opencode.listModels).toHaveBeenCalledWith({ fresh: true });
-    expect(call(/INSERT INTO ai_engine_model_cache/)).toBeTruthy();
+    const writes = calls();
+    const write = writes.find((c) => /INSERT INTO ai_engine_model_cache/.test(c.sql));
+    expect(write).toBeTruthy();
+    // F8: replace is one data-modifying CTE statement inside a per-engine
+    // advisory-locked transaction, so concurrent refreshes cannot mix
+    // catalogues and a failed insert still keeps the previous rows.
+    const cacheWrites = writes.filter((c) => /ai_engine_model_cache/.test(c.sql) && /^(WITH|DELETE|INSERT)/.test(c.sql));
+    expect(cacheWrites).toHaveLength(1);
+    expect(write.sql).toMatch(/^WITH removed AS \(DELETE FROM ai_engine_model_cache WHERE engine = \$1\) INSERT INTO ai_engine_model_cache/);
+    expect(write.sql).toMatch(/ON CONFLICT \(engine, provider, model_id\) DO UPDATE/);
+    expect(write.sql).not.toMatch(/;\s*(BEGIN|COMMIT|DELETE|INSERT)/i);
+    const sqls = writes.map((c) => c.sql);
+    const replaceAt = sqls.findIndex((s) => /^WITH removed AS/.test(s));
+    expect(sqls.indexOf('BEGIN')).toBeLessThan(replaceAt);
+    expect(sqls.findIndex((s) => /pg_advisory_xact_lock/.test(s))).toBeLessThan(replaceAt);
+    expect(replaceAt).toBeLessThan(sqls.indexOf('COMMIT'));
   });
 
   it('still returns discovered models when the cache write fails', async () => {
@@ -272,12 +294,16 @@ describe('GET /ai/engine/models', () => {
     ]);
     pool.query
       .mockResolvedValueOnce({ rows: [ROW] })
-      .mockRejectedValueOnce(new Error('cache write failed'));
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ rows: [{}] })
+      .mockRejectedValueOnce(new Error('cache write failed'))
+      .mockResolvedValueOnce({}); // ROLLBACK
 
     const res = await request(app()).get('/api/super-admin/ai/engine/models?engine=opencode');
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({ stale: false });
     expect(res.body.data.models.map((m) => m.id)).toEqual(['p/free']);
+    expect(calls().some((c) => c.sql === 'ROLLBACK')).toBe(true);
   });
 
   it('still returns a stale response when both discovery and the cache read fail', async () => {
