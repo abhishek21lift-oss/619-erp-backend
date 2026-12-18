@@ -6,7 +6,13 @@ RUN npm ci --only=production
 FROM node:22-bookworm-slim AS runner
 WORKDIR /app
 RUN groupadd --system --gid 1001 nodejs && \
-    useradd --system --uid 1001 express
+    useradd --system --uid 1001 --create-home express
+# OpenCode CLI for the managed AI engine runtime, pinned to the version the
+# adapter's SDK/API contract was verified against. The adapter spawns
+# `opencode serve` as the unprivileged express user in an isolated temp
+# workspace and finds it on PATH (/usr/local/bin/opencode).
+RUN npm install -g --no-fund --no-audit @opencode/cli@2.6.3 \
+    && npm cache clean --force
 COPY --from=deps --chown=express:nodejs /app/node_modules ./node_modules
 COPY --chown=express:nodejs . .
 USER express

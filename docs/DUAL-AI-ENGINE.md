@@ -1,9 +1,13 @@
 # Dual AI Engine — OpenRouter + OpenCode (exclusive global switch)
 
-Status: implemented and verified locally. Production rollout follows the standard
-PR merge to `main` (backend then frontend); backend deploy takes the verified
-pre-migrate backup and applies migration 315. Local `myptstudio` was backed up
-and restored into a temp DB before migration 315 was applied.
+Status: deployed to production on 2026-12-18. Backend
+`527bebc7219d1a1162d360258cb3fcca273957f7` (PR #427, migration 315 applied
+after the deploy workflow's verified pre-migrate backup) and frontend
+`4a3f55bc8f6ebf73b3cb533033a1c6a571866a5d` (PR #631). The managed OpenCode
+runtime is baked into the backend image (`@opencode/cli@2.6.3`) so production
+needs no external OpenCode server or provider credentials for the free-model
+policy. Local `myptstudio` was backed up and restored into a temp DB before
+migration 315 was applied.
 
 ## What changed
 
@@ -37,7 +41,10 @@ and restored into a temp DB before migration 315 was applied.
 ## OpenCode isolation and policy gates
 
 - **Managed runtime** (`OPENCODE_BIN`, optional fixed `AI_OPENCODE_PORT`):
-  spawns `opencode serve --hostname 127.0.0.1 --port <random>` with a random
+  the backend image installs the pinned official CLI (`@opencode/cli@2.6.3`,
+  see `Dockerfile`), so a standard deploy has a binary on `PATH`; `OPENCODE_BIN`
+  is only needed for a custom image or path. The adapter spawns
+  `opencode serve --hostname 127.0.0.1 --port <random>` with a random
   Basic-auth password, filtered child env allowlist (no host provider keys, no
   user `HOME`, no proxy secrets), isolated `HOME`/XDG/TMPDIR/empty workspace,
   and config content `permissions: deny-all`, `share: "disabled"`,
@@ -114,8 +121,9 @@ restored into a temporary DB with matching counts for `_migrations` 324,
 Post-apply checks passed: seed row as above, `updated_by`/`actor_id` TEXT, RLS
 enabled on all three tables with `deny_all_direct_access`, `anon`/`authenticated`
 have no SELECT, trigger blocked UPDATE in a rolled-back transaction, audit log
-remains empty, backend health 200. Migration 315 is **not** applied to
-production and has not been deployed.
+remains empty, backend health 200. Production applied migration 315 during the
+backend deploy on 2026-12-18 after a verified pre-migrate backup (12.6 MiB,
+285 tables with data; log `/var/backups/619/619-erp-2026-12-18T02-59-58-301Z.dump`).
 
 ## Platform API and frontend
 
@@ -199,6 +207,13 @@ dynamic import).
 - Managed-runtime fake-server test: isolated workspace start, Basic auth,
   `/api/info`, `/api/model` catalogue, free-only eligibility, workspace cleanup
   on stop, policy refusal — PASS.
+- Production runtime image (follow-up): `Dockerfile` installs
+  `@opencode/cli@2.6.3`; local `docker build` PASS and the built image reports
+  `opencode v2.6.3` as the unprivileged `express` user. Running the adapter
+  inside that image against the managed runtime returned health `ready`
+  (`mode: managed`, SDK loaded) and discovered **11 eligible free models**.
+  An actual chat call returned `429 provider.free-limit` for every free model
+  tried (see gap 9); catalogue/readiness is verified, generation quota is not.
 
 Known pre-existing failures (unrelated to these files):
 `tenantColumns.convention.test.js` flags `platform_command_center_settings`;
@@ -237,12 +252,20 @@ and `routes/diet.js`. Not modified.
    a local external OpenCode mock and throwaway database. It has not been run
    against a real external OpenCode/OpenRouter provider, a production build, or
    the production host.
-7. **Rollout state.** The changes are isolated on a clean `feat/dual-ai-engine`
-   branch (the source repositories also carry unrelated pre-existing
-   uncommitted work). Migration 315 is applied to the local `myptstudio`
-   database (backup verified and retained) and production applies it only via
-   the backend deploy workflow after its pre-migrate backup. The throwaway local
-   database `myptstudio_dual_e2e` remains for inspection (not dropped); E2E
+7. **Rollout state.** Dual engine and migration 315 are deployed to production
+   (backend `527bebc7`, frontend `4a3f55bc` on 2026-12-18). The source
+   repositories also carry unrelated pre-existing uncommitted work, left
+   untouched. Migration 315 is applied to the local `myptstudio` database
+   (backup verified and retained) and production applied it during the backend
+   deploy after its pre-migrate backup. The throwaway local database
+   `myptstudio_dual_e2e` remains for inspection (not dropped); E2E
    servers/mock were stopped and `/tmp/opencode` E2E artifacts removed.
 8. **Real-DB integration test not run:** `ai.conversations.legacyTenancy.realDb.integration.test.js`
    was excluded from the broad AI run (requires a seeded real DB).
+9. **Free-model quota is provider-controlled.** A local Docker smoke test of
+   the managed runtime discovered 11 eligible free models, but actual
+   generation returned `429 provider.free-limit` from the built-in OpenCode
+   service for every free model tried. The adapter surfaces that error and
+   same-engine fallback only tries other free models; production egress/IP may
+   have a different quota. Paid models or studio-owned provider credentials
+   require external mode with an operator-managed runtime.
