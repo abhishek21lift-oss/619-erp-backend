@@ -111,12 +111,15 @@ describe('filters are bound, never concatenated', () => {
     expect(listCall()[1]).toContain('trainer');
   });
 
-  it("treats role=platform as the operators, not a literal role value", async () => {
+  it("treats role=platform as the live grant, not the role column", async () => {
     await request(app).get('/api/platform/users?role=platform');
-    // 'platform' is not a value users.role can hold — binding it would return
-    // nothing and look like "there are no platform users".
-    expect(listCall()[1]).not.toContain('platform');
-    expect(sqlOf()).toMatch(/u\.role = 'super_admin'/);
+    // 'platform' is not a value users.role can hold, and the role column alone
+    // is not access: a revoked operator keeps role super_admin and must not
+    // appear under "Platform operators".
+    const [sql, params] = listCall();
+    expect(params).not.toContain('platform');
+    expect(String(sql)).toMatch(/EXISTS \(SELECT 1 FROM platform_owners po[\s\S]*po\.revoked_at IS NULL/);
+    expect(String(sql)).not.toMatch(/u\.role = 'super_admin'/);
   });
 });
 
@@ -156,6 +159,11 @@ describe('status filters', () => {
     expect(sqlOf()).toMatch(pattern);
   });
 
+  it('reports no live sessions for a soft-deleted account', async () => {
+    await request(app).get('/api/platform/users?status=deleted');
+    expect(sqlOf()).toMatch(/CASE WHEN u\.deleted_at IS NULL THEN/);
+  });
+
   it('shows soft-deleted accounts when asked, rather than hiding them always', async () => {
     // "What happened to this login" is the question a directory has to answer,
     // and an account that silently vanishes sends somebody to the database.
@@ -172,7 +180,7 @@ describe('the summary', () => {
     expect(res.body.data.total).toBe(8);
   });
 
-  it('counts platform operators separately from studio roles', async () => {
+  it('counts platform operators by live grant and keeps the total inclusive of deleted', async () => {
     pool.query.mockResolvedValue({ rows: [{}] });
     await request(app).get('/api/platform/users/summary');
     const sql = sqlOf();
@@ -180,7 +188,10 @@ describe('the summary', () => {
     expect(sql).toMatch(/role = 'trainer'\)::int\s+AS owners/);
     expect(sql).not.toMatch(/role = 'admin'/);
     expect(sql).toMatch(/AS members/);
-    expect(sql).toMatch(/AS platform/);
+    expect(sql).toMatch(/po\.user_id IS NOT NULL\)::int\s+AS platform/);
+    expect(sql).toMatch(/LEFT JOIN platform_owners po[\s\S]*revoked_at IS NULL/);
+    // `total` matches the directory footer's denominator (deleted included).
+    expect(sql).toMatch(/count\(\*\)::int\s+AS total/);
   });
 
   it('also reads platform-wide', async () => {

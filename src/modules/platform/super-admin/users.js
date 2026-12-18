@@ -85,7 +85,9 @@ router.get('/users', async (req, res, next) => {
     }
     if (org) where.push(`u.organization_id = ${bind(org)}`);
 
-    if (role === 'platform') where.push("u.role = 'super_admin'");
+    // Platform access is the live grant, not the role column: a super_admin
+    // whose grant was revoked is not an operator.
+    if (role === 'platform') where.push('EXISTS (SELECT 1 FROM platform_owners po WHERE po.user_id = u.id AND po.revoked_at IS NULL)');
     else if (role) where.push(`u.role = ${bind(role)}`);
 
     if (status === 'deleted') where.push('u.deleted_at IS NOT NULL');
@@ -108,9 +110,13 @@ router.get('/users', async (req, res, next) => {
                 -- column claims.
                 (po.user_id IS NOT NULL) AS has_platform_grant,
                 COALESCE(up.mfa_enabled, false) AS mfa_enabled,
-                (SELECT count(*) FROM refresh_tokens rt
-                  WHERE rt.user_id = u.id AND rt.revoked_at IS NULL
-                    AND rt.expires_at > NOW())::int AS active_sessions
+                -- A deleted account has no live sessions, whatever rows the
+                -- token table still holds.
+                (CASE WHEN u.deleted_at IS NULL THEN (
+                  SELECT count(*) FROM refresh_tokens rt
+                   WHERE rt.user_id = u.id AND rt.revoked_at IS NULL
+                     AND rt.expires_at > NOW()
+                ) ELSE 0 END)::int AS active_sessions
            FROM users u
            LEFT JOIN organizations o ON o.id = u.organization_id
            LEFT JOIN user_profiles up ON up.user_id = u.id
@@ -146,19 +152,23 @@ router.get('/users/summary', async (req, res, next) => {
   try {
     const { rows } = await runAsPlatform(() => pool.query(`
       SELECT
-        count(*) FILTER (WHERE deleted_at IS NULL)::int                                AS total,
-        count(*) FILTER (WHERE deleted_at IS NULL AND is_active)::int                  AS active,
-        count(*) FILTER (WHERE deleted_at IS NULL AND NOT is_active)::int              AS inactive,
-        count(*) FILTER (WHERE deleted_at IS NOT NULL)::int                            AS deleted,
-        count(*) FILTER (WHERE deleted_at IS NULL AND role = 'trainer')::int           AS owners,
-        count(*) FILTER (WHERE deleted_at IS NULL AND role = 'member')::int            AS members,
-        count(*) FILTER (WHERE deleted_at IS NULL AND role = 'super_admin')::int       AS platform,
+        -- Every account, soft-deleted included: the same denominator the
+        -- directory table's footer uses. Live = total - deleted.
+        count(*)::int                                                                  AS total,
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND u.is_active)::int              AS active,
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND NOT u.is_active)::int          AS inactive,
+        count(*) FILTER (WHERE u.deleted_at IS NOT NULL)::int                          AS deleted,
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND u.role = 'trainer')::int       AS owners,
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND u.role = 'member')::int        AS members,
+        -- Platform operators are the live GRANT, not the role column.
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND po.user_id IS NOT NULL)::int   AS platform,
         -- "Never signed in" is a real operational category: an invitation that
         -- was accepted but never used looks identical to an active account in
         -- every other column.
-        count(*) FILTER (WHERE deleted_at IS NULL AND last_login IS NULL)::int         AS never_signed_in,
-        count(*) FILTER (WHERE deleted_at IS NULL AND last_login < NOW() - INTERVAL '90 days')::int AS dormant_90d
-      FROM users`));
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND u.last_login IS NULL)::int     AS never_signed_in,
+        count(*) FILTER (WHERE u.deleted_at IS NULL AND u.last_login < NOW() - INTERVAL '90 days')::int AS dormant_90d
+      FROM users u
+      LEFT JOIN platform_owners po ON po.user_id = u.id AND po.revoked_at IS NULL`));
     res.json({ data: rows[0] });
   } catch (err) { next(err); }
 });
