@@ -25,6 +25,14 @@ const LOGIN_COUNT_CEILING = 10000;
 const THREAT_WINDOW_HOURS = 24;
 const THREAT_MIN_FAILURES = 5;
 
+// Outcomes that mean a credential was actually refused. `mfa_required` is the
+// normal first step of a two-step sign-in (logged before the code is entered)
+// and `wrong_portal` follows a CORRECT password on the other door; counting
+// either as a failure reports the operator's own login as an attack and makes
+// five ordinary logins look like a breach. Must match the CHECK constraint in
+// migration 270 / 125.
+const FAILED_OUTCOMES = "('bad_password', 'unknown_user', 'inactive', 'mfa_failed')";
+
 function buildLoginFilter(query) {
   const where = [];
   const params = [];
@@ -37,7 +45,7 @@ function buildLoginFilter(query) {
   if (query.ip) add('e.ip_address = $?', query.ip);
   // "Only the failures" is the single most common thing an operator wants, and
   // spelling out five outcome values in the query string is not it.
-  if (query.failed === 'true') where.push(`e.outcome <> 'success'`);
+  if (query.failed === 'true') where.push(`e.outcome IN ${FAILED_OUTCOMES}`);
   if (query.from) add('e.created_at >= $?::timestamptz', query.from);
   if (query.to) add("e.created_at < ($?::date + INTERVAL '1 day')", query.to);
   if (query.q) {
@@ -56,9 +64,10 @@ router.get('/security/overview', async (req, res, next) => {
     const [logins, mfa, sessions, impersonations] = await Promise.all([
       pool.query(
         `SELECT count(*) FILTER (WHERE outcome = 'success')::int          AS success_24h,
-                count(*) FILTER (WHERE outcome <> 'success')::int         AS failed_24h,
-                count(DISTINCT ip_address) FILTER (WHERE outcome <> 'success')::int AS failing_ips_24h,
-                count(DISTINCT email_attempted) FILTER (WHERE outcome <> 'success')::int AS targeted_accounts_24h,
+                count(*) FILTER (WHERE outcome = 'bad_password')::int     AS bad_password_24h,
+                count(*) FILTER (WHERE outcome IN ${FAILED_OUTCOMES})::int AS failed_24h,
+                count(DISTINCT ip_address) FILTER (WHERE outcome IN ${FAILED_OUTCOMES})::int AS failing_ips_24h,
+                count(DISTINCT email_attempted) FILTER (WHERE outcome IN ${FAILED_OUTCOMES})::int AS targeted_accounts_24h,
                 -- The loudest signal in the table: the password was right and
                 -- only the second factor stopped them.
                 count(*) FILTER (WHERE outcome = 'mfa_failed')::int       AS mfa_failed_24h
@@ -80,10 +89,12 @@ router.get('/security/overview', async (req, res, next) => {
            FROM refresh_tokens
           WHERE revoked_at IS NULL AND expires_at > now()`
       ),
+      // Same source the Impersonation sessions list reads, so the tile and the
+      // list cannot disagree about what happened this week.
       pool.query(
         `SELECT count(*)::int AS impersonations_7d
-           FROM activity_log
-          WHERE action = 'user_impersonated' AND created_at > now() - INTERVAL '7 days'`
+           FROM impersonation_sessions
+          WHERE started_at > now() - INTERVAL '7 days'`
       ),
     ]);
 
@@ -190,7 +201,7 @@ router.get('/security/threats', async (req, res, next) => {
                      AND s.created_at > max(e.created_at)
                 ) AS succeeded_after
            FROM login_events e
-          WHERE e.outcome <> 'success'
+          WHERE e.outcome IN ${FAILED_OUTCOMES}
             AND e.created_at > now() - ($1 || ' hours')::interval
             AND e.email_attempted IS NOT NULL
           GROUP BY e.email_attempted
@@ -204,7 +215,7 @@ router.get('/security/threats', async (req, res, next) => {
                 count(DISTINCT e.email_attempted)::int AS accounts_targeted,
                 max(e.created_at) AS last_attempt
            FROM login_events e
-          WHERE e.outcome <> 'success'
+          WHERE e.outcome IN ${FAILED_OUTCOMES}
             AND e.created_at > now() - ($1 || ' hours')::interval
             AND e.ip_address IS NOT NULL
           GROUP BY e.ip_address
