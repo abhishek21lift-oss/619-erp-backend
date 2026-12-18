@@ -105,7 +105,10 @@ if (isProd && rlsEnforcementEnabled()) {
 if (isProd) {
   const trustProxy = (process.env.TRUST_PROXY || '').trim();
   if (trustProxy !== '2') {
-    logger.warn(
+    // `error`, not `warn`: with the wrong hop count every Security Centre row
+    // and the per-IP login limiter record the frontend container's private
+    // address instead of the client.
+    logger.error(
       'TRUST_PROXY is not set to 2 in production. '
       + 'If the deployment topology includes nginx + Next.js rewrite (2 proxy hops), '
       + 'set TRUST_PROXY=2 so req.ip resolves to the real client IP. '

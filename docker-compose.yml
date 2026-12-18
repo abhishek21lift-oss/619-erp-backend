@@ -114,10 +114,12 @@ services:
       PLATFORM_SESSION_ENFORCE: ${PLATFORM_SESSION_ENFORCE:-on}
       JWT_SECRET: ${JWT_SECRET}
       FRONTEND_URL: ${FRONTEND_URL}
-      # Number of proxies in front of Express. Unset collapses req.ip to the
-      # frontend container, turning the per-IP login limiter into one
-      # platform-wide bucket. The VPS path is nginx -> Next -> API, so 2.
-      TRUST_PROXY: ${TRUST_PROXY:-}
+      # Number of proxies in front of Express. Leave it unset and req.ip is the
+      # frontend container's private address: the per-IP login limiter becomes
+      # one platform-wide bucket and every row in Security shows 172.x. The
+      # VPS path is nginx -> Next -> API, so the default here is 2 — matching
+      # server.js's production guard.
+      TRUST_PROXY: ${TRUST_PROXY:-2}
       APP_TIMEZONE: ${APP_TIMEZONE:-}
       # QR check-in signatures. Unset falls back to JWT_SECRET; naming it here
       # is what lets the box rotate it independently.

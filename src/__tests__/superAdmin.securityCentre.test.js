@@ -34,7 +34,7 @@ const calls = () => pool.query.mock.calls.map(([sql, params]) => ({ sql: String(
 const call = (re) => calls().find((c) => re.test(c.sql));
 
 const STATS = {
-  success_24h: 40, failed_24h: 12, failing_ips_24h: 3,
+  success_24h: 40, bad_password_24h: 8, failed_24h: 12, failing_ips_24h: 3,
   targeted_accounts_24h: 5, mfa_failed_24h: 2,
 };
 
@@ -86,6 +86,22 @@ describe('overview', () => {
     expect(res.body.data.logins_24h.mfa_failed_24h).toBe(2);
   });
 
+  it('does not count an MFA challenge or a wrong-door attempt as a failed sign-in', async () => {
+    // A normal two-step super_admin sign-in writes mfa_required before the
+    // code is entered. Counting that as a failure reported the operator's own
+    // login as "1 account targeted" and tripped the threat window.
+    pool.query
+      .mockResolvedValueOnce({ rows: [STATS] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ active: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ impersonations_7d: 0 }] });
+    await request(app()).get('/api/super-admin/security/overview');
+    const sql = call(/FROM login_events/).sql;
+    expect(sql).toMatch(/outcome = 'bad_password'\)::int AS bad_password_24h/);
+    expect(sql).toMatch(/outcome IN \('bad_password', 'unknown_user', 'inactive', 'mfa_failed'\)\)::int AS failed_24h/);
+    expect(sql).not.toMatch(/outcome <> 'success'/);
+  });
+
   it('is measured at request time, never cached', async () => {
     pool.query
       .mockResolvedValueOnce({ rows: [STATS] })
@@ -116,7 +132,8 @@ describe('login events feed', () => {
     // operator should have to do to see what matters.
     setup();
     await request(app()).get('/api/super-admin/security/login-events?failed=true');
-    expect(calls()[0].sql).toMatch(/e\.outcome <> 'success'/);
+    expect(calls()[0].sql).toMatch(/e\.outcome IN \('bad_password', 'unknown_user', 'inactive', 'mfa_failed'\)/);
+    expect(calls()[0].sql).not.toMatch(/<> 'success'/);
   });
 
   it('filters by IP, user, org and method', async () => {
@@ -192,7 +209,10 @@ describe('threats', () => {
   it('only ever looks at failures', async () => {
     setup();
     await request(app()).get('/api/super-admin/security/threats');
-    for (const c of calls()) expect(c.sql).toMatch(/e\.outcome <> 'success'/);
+    for (const c of calls()) {
+      expect(c.sql).toMatch(/e\.outcome IN \('bad_password', 'unknown_user', 'inactive', 'mfa_failed'\)/);
+      expect(c.sql).not.toMatch(/e\.outcome <> 'success'/);
+    }
   });
 });
 
