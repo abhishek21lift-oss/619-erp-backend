@@ -65,6 +65,8 @@ jest.mock('../db/pool', () => ({
 const gateway = require('../lib/ai/gateway');
 const observations = require('../lib/ai/observations');
 const aiSettings = require('../lib/ai/settings');
+const engineSettings = require('../lib/ai/engineSettings');
+const opencodeAdapter = require('../lib/ai/engines/opencode');
 const { STATUS } = require('../modules/command-center/registry');
 
 // ── FreeLLMAPI, as fixtures ──────────────────────────────────────────────────
@@ -141,6 +143,7 @@ beforeEach(() => {
   process.env.AI_SECONDARY_MODEL = 'nvidia/llama-3.3-70b';
   process.env.AI_FALLBACK_MODEL = 'nvidia/llama-3.3-70b';
   aiSettings._setCache(null);
+  engineSettings._setCache(null);
   routes = {
     '/livez': live(), '/readyz': ready(), '/v1/providers': providersOk(), '/v1/models': modelsOk(),
   };
@@ -775,5 +778,222 @@ describe('observations', () => {
   it('keeps a bounded ring', () => {
     for (let i = 0; i < observations.LIMIT + 50; i += 1) observations.recordSuccess({ requested_model: 'm', served_model: 'm', latency_ms: i });
     expect(observations.summary({ windowMs: 1e9 }).calls).toBe(observations.LIMIT);
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+describe('OpenCode active: engine-aware Command Center monitoring', () => {
+  const OC_MODELS = [
+    { engine: 'opencode', id: 'opencode/free', providerID: 'opencode', modelID: 'free', provider: 'opencode', name: 'Free', type: 'chat', free: true, enabled: true, status: 'active' },
+    { engine: 'opencode', id: 'opencode/paid', providerID: 'opencode', modelID: 'paid', provider: 'opencode', name: 'Paid', type: 'chat', free: false, enabled: true, status: 'active' },
+  ];
+  const setOpenCode = (over = {}) => {
+    engineSettings._setCache({
+      active_engine: 'opencode',
+      config_version: 4,
+      opencode_model: null,
+      opencode_allowed_tools: [],
+      opencode_require_free: true,
+      opencode_allow_paid: false,
+      opencode_policy_ack: true,
+      ...over,
+    });
+  };
+  const spyOpenCode = ({ health, models } = {}) => {
+    jest.spyOn(opencodeAdapter, 'isConfigured').mockReturnValue(true);
+    jest.spyOn(opencodeAdapter, 'health').mockResolvedValue(health || {
+      engine: 'opencode', ok: true, state: 'ready', configured: true, mode: 'external',
+      checks: { configured: true, reachable: true, authenticated: true, sdk_loaded: true },
+      latency_ms: 12, checked_at: '2026-12-19T00:00:00.000Z',
+    });
+    return jest.spyOn(opencodeAdapter, 'listModels').mockResolvedValue(models || OC_MODELS);
+  };
+
+  afterEach(() => { jest.restoreAllMocks(); engineSettings._setCache(null); });
+
+  it('ai card reads OpenCode runtime/catalogue and never probes FreeLLMAPI', async () => {
+    setOpenCode({ opencode_model: 'opencode/free' });
+    spyOpenCode();
+    const card = await ai().collect();
+    expect(fetchCalls).toHaveLength(0);
+    expect(card.status).toBe(STATUS.HEALTHY);
+    expect(card.data.engine).toBe('opencode');
+    expect(card.data.gateway).toMatchObject({ kind: 'opencode', endpoint: null, status: STATUS.HEALTHY, reason: null });
+    expect(card.data.routing).toMatchObject({
+      primary: 'opencode/free', secondary: null, fallback: null,
+      override: { primary: 'opencode/free', secondary: null, fallback: null },
+    });
+    expect(card.data.routing.sources.primary).toBe('override');
+    expect(card.data.reconciliation).toMatchObject({
+      state: 'consistent', verified: { catalog: true, traffic: false, gateway: true },
+    });
+    expect(card.data.reconciliation.findings).toEqual([]);
+  });
+
+  it('auto-selects the first eligible model and flags an ineligible configured paid model as mismatch', async () => {
+    setOpenCode({ opencode_model: 'opencode/paid' });
+    spyOpenCode();
+    const card = await ai().collect();
+    expect(fetchCalls).toHaveLength(0);
+    expect(card.status).toBe(STATUS.WARNING);
+    expect(card.data.routing.primary).toBe('opencode/free');
+    expect(card.data.routing.override.primary).toBe('opencode/paid');
+    expect(card.data.reconciliation.state).toBe('mismatch');
+    const f = card.data.reconciliation.findings.find((x) => x.code === 'configured_model_unavailable');
+    expect(f.message).toMatch(/opencode\/paid.*paid access is disabled/);
+    expect(f.source).toMatch(/GET \/api\/model/);
+  });
+
+  it('runtime failure is critical from OpenCode health, with no AI_BASE_URL request', async () => {
+    setOpenCode({ opencode_model: 'opencode/free' });
+    spyOpenCode({ health: { engine: 'opencode', ok: false, state: 'unavailable', configured: true, problem: 'OpenCode server is unreachable', latency_ms: 5 } });
+    const card = await ai().collect();
+    expect(fetchCalls).toHaveLength(0);
+    expect(card.status).toBe(STATUS.CRITICAL);
+    expect(card.data.gateway).toMatchObject({ kind: 'opencode', status: STATUS.CRITICAL });
+    expect(card.reason).toMatch(/OpenCode/);
+    expect(card.data.reconciliation.state).toBe('runtime_failure');
+    expect(card.data.reconciliation.findings.find((f) => f.code === 'gateway_failure').source).toMatch(/OpenCode runtime/);
+  });
+
+  it('catalogue failure fails closed as critical rather than reporting healthy', async () => {
+    setOpenCode({ opencode_model: 'opencode/free' });
+    spyOpenCode();
+    opencodeAdapter.listModels.mockRejectedValue(new Error('OpenCode catalogue down'));
+    const card = await ai().collect();
+    expect(fetchCalls).toHaveLength(0);
+    expect(card.status).toBe(STATUS.CRITICAL);
+    expect(card.data.gateway.status).toBe(STATUS.CRITICAL);
+    expect(card.data.gateway.reason).toMatch(/catalogue could not be loaded/);
+    expect(card.data.reconciliation.state).toBe('runtime_failure');
+  });
+
+  it('model inventory uses the OpenCode catalogue and eligibility, never FreeLLMAPI', async () => {
+    setOpenCode();
+    spyOpenCode();
+    usage.inventory = [
+      { model: 'opencode/free', last_used_at: '2026-12-18T08:00:00.000Z', requests_30d: 7 },
+      { model: 'legacy/openrouter-model', last_used_at: '2026-12-01T08:00:00.000Z', requests_30d: 2 },
+    ];
+    const { modelInventory } = require('../modules/command-center/ai-inventory.service');
+    const inv = await modelInventory({ fresh: true, now: 20_000_000_000 });
+    expect(fetchCalls).toHaveLength(0);
+    expect(opencodeAdapter.listModels).toHaveBeenCalledWith({ fresh: true });
+    expect(inv.gateway).toMatchObject({ kind: 'opencode', endpoint: null, status: STATUS.HEALTHY, reason: null });
+    expect(inv.source).toBe('OpenCode runtime (/api/model)');
+    expect(inv.exposed).toBe(true);
+    expect(inv.configured.find((c) => c.tier === 'primary')).toMatchObject({ id: 'opencode/free', router: false });
+    const free = inv.models.find((m) => m.id === 'opencode/free');
+    const paid = inv.models.find((m) => m.id === 'opencode/paid');
+    expect(free).toMatchObject({ provider: 'opencode', available: true, unavailable_reason: null, configured_tiers: ['primary'], requests_30d: 7 });
+    expect(paid).toMatchObject({ available: false, unavailable_reason: 'paid model while paid access is disabled', configured_tiers: [] });
+    expect(inv.routers).toEqual([]);
+    expect(inv.served_not_in_catalog).toEqual([expect.objectContaining({ id: 'legacy/openrouter-model' })]);
+  });
+
+  it('inventory reports an unreadable OpenCode catalogue without falling back to FreeLLMAPI', async () => {
+    setOpenCode();
+    spyOpenCode();
+    opencodeAdapter.listModels.mockRejectedValue(new Error('catalogue timeout'));
+    const { modelInventory } = require('../modules/command-center/ai-inventory.service');
+    const inv = await modelInventory({ now: 20_000_000_001 });
+    expect(fetchCalls).toHaveLength(0);
+    expect(inv.gateway).toMatchObject({ kind: 'opencode', status: STATUS.CRITICAL });
+    expect(inv.models).toBeNull();
+    expect(inv.reason).toMatch(/catalogue timeout/);
+  });
+
+  it('FreeLLMAPI card is expected-unavailable while OpenCode is active, and never probes AI_BASE_URL', async () => {
+    setOpenCode();
+    const card = await freellmapi().collect();
+    expect(fetchCalls).toHaveLength(0);
+    expect(card.status).toBe(STATUS.UNAVAILABLE);
+    expect(card.expected).toBe(true);
+    expect(card.reason).toMatch(/OpenCode is the active AI engine/);
+  });
+
+  it('ai.gateway.check is unavailable and ai.test uses the captured OpenCode snapshot', async () => {
+    setOpenCode({ opencode_model: 'opencode/free' });
+    spyOpenCode();
+    const commands = require('../modules/command-center/commands.service');
+    commands._resetCooldowns();
+    const req = { id: 'req-oc', user: { id: 'sa1', name: 'Op', email: 'op@example.com' } };
+    await expect(commands.run('ai.gateway.check', { req }))
+      .rejects.toMatchObject({ status: 503, code: 'COMMAND_UNAVAILABLE' });
+    expect(fetchCalls).toHaveLength(0);
+
+    const router = require('../lib/ai/router');
+    const routedChat = jest.spyOn(router, 'routedChat').mockResolvedValue({
+      content: 'ready', model: 'opencode/free', requested_model: 'opencode/free',
+      tier: 'primary', engine: 'opencode', provider: 'opencode', used_fallback: false,
+    });
+    const out = await commands.run('ai.test', { req });
+    expect(out.output).toMatchObject({
+      ok: true, engine: 'opencode', requested_model: 'opencode/free',
+      model: 'opencode/free', provider: 'opencode',
+    });
+    expect(out.output.gateway).toMatchObject({ kind: 'opencode', endpoint: null });
+    expect(routedChat).toHaveBeenCalledWith(expect.objectContaining({
+      intent: 'chat',
+      snapshot: expect.objectContaining({ active_engine: 'opencode', opencode_model: 'opencode/free' }),
+    }));
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it('ai.test failure diagnosis checks OpenCode health instead of probing FreeLLMAPI', async () => {
+    setOpenCode({ opencode_model: 'opencode/free' });
+    spyOpenCode({ health: { engine: 'opencode', ok: false, state: 'unavailable', problem: 'OpenCode server is unreachable' } });
+    const commands = require('../modules/command-center/commands.service');
+    commands._resetCooldowns();
+    const req = { id: 'req-oc-fail', user: { id: 'sa1', name: 'Op', email: 'op@example.com' } };
+    const router = require('../lib/ai/router');
+    jest.spyOn(router, 'routedChat').mockRejectedValue(new Error('OpenCode provider request failed'));
+    let caught;
+    try { await commands.run('ai.test', { req }); } catch (e) { caught = e; }
+    expect(caught.status).toBe(500);
+    expect(fetchCalls).toHaveLength(0);
+    expect(caught.output.gateway).toMatchObject({ kind: 'opencode', status: 'critical' });
+    expect(caught.message).toMatch(/OpenCode server is unreachable/);
+  });
+
+  it('Guardian rules diagnose OpenCode failures and mismatches without a FreeLLMAPI card', () => {
+    const { applyRule } = require('../modules/command-center/guardian.service');
+    const { RULES } = require('../modules/command-center/guardian.rules');
+    const rule = (id) => RULES.find((r) => r.id === id);
+    const gwc = { name: 'freellmapi', status: 'unavailable', expected: true, data: null };
+    const down = {
+      freellmapi: gwc,
+      ai: {
+        name: 'ai', status: 'critical',
+        data: {
+          gateway: { kind: 'opencode', status: 'critical', reason: 'OpenCode server is unreachable' },
+          reconciliation: { state: 'runtime_failure', findings: [] },
+          observed: { consecutive_failures: 3 },
+        },
+      },
+    };
+    expect(applyRule(rule('ai.gateway_down'), down)).toBeTruthy();
+    expect(applyRule(rule('ai.gateway_down'), {
+      freellmapi: gwc,
+      ai: { name: 'ai', status: 'healthy', data: { gateway: { kind: 'opencode', status: 'healthy' }, reconciliation: { state: 'consistent', findings: [] } } },
+    })).toBeFalsy();
+
+    const mismatch = {
+      freellmapi: gwc,
+      ai: {
+        name: 'ai', status: 'warning',
+        data: {
+          gateway: { kind: 'opencode', status: 'healthy', reason: null },
+          reconciliation: {
+            state: 'mismatch',
+            findings: [{ code: 'configured_model_unavailable', severity: 'warning', message: 'Configured primary model "opencode/paid" ...' }],
+          },
+          last_hour: { fallback_rate: 0.2 },
+        },
+      },
+    };
+    expect(applyRule(rule('ai.configured_model_unavailable'), mismatch)).toBeTruthy();
+    mismatch.ai.data.gateway.status = 'critical';
+    expect(applyRule(rule('ai.configured_model_unavailable'), mismatch)).toBeFalsy();
   });
 });

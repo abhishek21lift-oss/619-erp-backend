@@ -40,6 +40,7 @@ const engines = require('../../../lib/ai/engines');
 const aiSettings = require('../../../lib/ai/settings');
 const { models: aiModels } = require('../../../lib/ai/models');
 const gateway = require('../../../lib/ai/gateway');
+const opencode = require('../../../lib/ai/engines/opencode');
 const observations = require('../../../lib/ai/observations');
 const aiQuota = require('../../../lib/aiQuota');
 const { configuredInCatalog } = require('./freellmapi.collector');
@@ -65,6 +66,11 @@ const COST_SQL = `
  + COALESCE(r.completion_per_1k_inr, 0) * l.tokens_completion / 1000.0)`;
 
 const GATEWAY_WAIT_MS = 3000;
+const OPENCODE_WAIT_MS = 2500;
+
+function errorText(err, fallback = 'unknown error') {
+  return String(err?.message || err || fallback).slice(0, 200);
+}
 
 /** Resolve to null rather than wait past `ms`. The work itself carries on. */
 function withTimeout(promise, ms) {
@@ -74,6 +80,22 @@ function withTimeout(promise, ms) {
     if (typeof timer.unref === 'function') timer.unref();
   });
   return Promise.race([promise.catch(() => null), deadline]).finally(() => clearTimeout(timer));
+}
+
+/** Settle a probe within `ms`, keeping its value, error or timeout distinct. */
+function bounded(promise, ms) {
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([
+    Promise.resolve(promise).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    ),
+    deadline,
+  ]).finally(() => clearTimeout(timer));
 }
 
 async function optional(fn, fallback = null) {
@@ -97,19 +119,121 @@ function effectiveRouting(overrideRow) {
 }
 
 /**
+ * Engine-native OpenCode monitoring: runtime health, model catalogue and the
+ * policy-resolved routing chain, without touching AI_BASE_URL / FreeLLMAPI.
+ */
+async function opencodeProbe(engine, snapshot) {
+  const checked_at = new Date().toISOString();
+  const [healthRes, catalogRes] = await Promise.all([
+    bounded(engine.health(), OPENCODE_WAIT_MS),
+    bounded(engine.listModels(), OPENCODE_WAIT_MS),
+  ]);
+  const health = healthRes.ok ? healthRes.value : null;
+  const models = catalogRes.ok && Array.isArray(catalogRes.value) && catalogRes.value.length
+    ? catalogRes.value : null;
+  let chain = null;
+  let chain_error = null;
+  if (health?.ok === true && snapshot.opencode_policy_ack === true && models) {
+    try { chain = opencode.resolveChainFromCatalog(models, snapshot); }
+    catch (err) { chain_error = err; }
+  }
+  return {
+    kind: 'opencode',
+    checked_at,
+    endpoint: null,
+    health,
+    catalog: models ? { models } : null,
+    chain,
+    health_error: healthRes.timedOut
+      ? `OpenCode health check did not finish within ${OPENCODE_WAIT_MS}ms`
+      : (healthRes.ok ? null : errorText(healthRes.error, 'OpenCode health check failed')),
+    catalog_error: catalogRes.timedOut
+      ? `OpenCode model catalogue did not finish within ${OPENCODE_WAIT_MS}ms`
+      : (catalogRes.ok
+        ? (models ? null : 'OpenCode model catalogue is empty')
+        : errorText(catalogRes.error, 'OpenCode model catalogue could not be loaded')),
+    chain_error,
+  };
+}
+
+function opencodeVerdict(probe, snapshot) {
+  if (!probe) {
+    return { status: STATUS.CRITICAL, reason: `The OpenCode probe did not finish within ${GATEWAY_WAIT_MS}ms` };
+  }
+  if (probe.health_error) {
+    return { status: STATUS.CRITICAL, reason: `OpenCode runtime could not be checked: ${probe.health_error}` };
+  }
+  if (!probe.health || probe.health.ok !== true) {
+    const problem = probe.health?.problem || probe.health?.state || 'unknown state';
+    return { status: STATUS.CRITICAL, reason: `OpenCode runtime is not ready: ${problem}` };
+  }
+  if (snapshot.opencode_policy_ack !== true) {
+    return { status: STATUS.CRITICAL, reason: 'OpenCode provider privacy/commercial policy has not been acknowledged by an operator' };
+  }
+  if (!probe.catalog) {
+    return { status: STATUS.CRITICAL, reason: `OpenCode model catalogue could not be loaded: ${probe.catalog_error}` };
+  }
+  if (probe.chain_error) {
+    return { status: STATUS.CRITICAL, reason: errorText(probe.chain_error, 'No eligible OpenCode model is available') };
+  }
+  return { status: STATUS.HEALTHY, reason: null };
+}
+
+function opencodeRouting(snapshot, chain) {
+  const configured = snapshot.opencode_model || null;
+  const primary = chain?.[0]?.model ?? null;
+  const fallback = (chain ?? []).find((step) => step.tier === 'fallback')?.model ?? null;
+  return {
+    primary,
+    secondary: null,
+    fallback,
+    sources: {
+      primary: primary && primary === configured ? 'override' : 'default',
+      secondary: 'default',
+      fallback: 'default',
+    },
+    override: { primary: configured, secondary: null, fallback: null },
+    from_env: { primary: null, secondary: null, fallback: null },
+    updated_at: null,
+  };
+}
+
+function opencodeConfiguredStates(catalog, snapshot) {
+  const configured = snapshot?.opencode_model || null;
+  if (!configured) return [];
+  const models = catalog?.models ?? [];
+  const hit = models.find((m) => m.id === configured || m.modelID === configured) || null;
+  const problem = hit ? opencode.eligibilityProblem(hit, snapshot) : null;
+  return [{
+    tier: 'primary',
+    id: configured,
+    router: false,
+    in_catalog: hit ? true : (models.length ? false : null),
+    available: hit ? problem === null : null,
+    unavailable_reason: problem,
+  }];
+}
+
+/**
  * Configuration versus reality. Pure: every input is passed in.
  *
  * @returns {{ state: 'consistent'|'mismatch'|'runtime_failure'|'not_verified',
  *             findings: Array<{code, severity, message, source}>,
  *             verified: { catalog: boolean, traffic: boolean, gateway: boolean } }}
  */
-function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }) {
+function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now(), snapshot = null, routedModels = null }) {
   const findings = [];
   const add = (code, severity, message, source) => findings.push({ code, severity, message, source });
+  const opencodeEngine = probe?.kind === 'opencode';
+  const catalogName = opencodeEngine ? 'OpenCode' : 'FreeLLMAPI';
+  const catalogSource = opencodeEngine ? 'GET /api/model' : 'GET /v1/models';
 
   // ── D: the gateway itself ────────────────────────────────────────────────
   if (verdict?.status === STATUS.CRITICAL) {
-    add('gateway_failure', 'critical', verdict.reason, 'FreeLLMAPI status (/livez, /readyz, /v1/providers)');
+    add('gateway_failure', 'critical', verdict.reason,
+      opencodeEngine
+        ? 'OpenCode runtime (/api/info, /api/model)'
+        : 'FreeLLMAPI status (/livez, /readyz, /v1/providers)');
   }
 
   // ── The client's own calls ───────────────────────────────────────────────
@@ -124,8 +248,10 @@ function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }
   }
 
   // ── A/B against D: is each configured model in the catalog, and available? ─
-  const catalogReadable = probe?.kind === 'freellmapi' && Array.isArray(probe?.catalog?.models);
-  const configuredStates = catalogReadable ? configuredInCatalog(probe.catalog) : [];
+  const catalogReadable = (probe?.kind === 'freellmapi' || opencodeEngine) && Array.isArray(probe?.catalog?.models);
+  const configuredStates = catalogReadable
+    ? (opencodeEngine ? opencodeConfiguredStates(probe.catalog, snapshot || {}) : configuredInCatalog(probe.catalog))
+    : [];
   if (catalogReadable) {
     const seen = new Set();
     for (const c of configuredStates) {
@@ -133,12 +259,12 @@ function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }
       seen.add(c.id);
       if (c.in_catalog === false) {
         add('configured_model_missing', 'warning',
-          `Configured ${c.tier} model "${c.id}" is not in FreeLLMAPI's catalog, so requests for it cannot be routed`,
-          'routing vs GET /v1/models');
+          `Configured ${c.tier} model "${c.id}" is not in ${catalogName}'s catalog, so requests for it cannot be routed`,
+          `routing vs ${catalogSource}`);
       } else if (c.available === false) {
         add('configured_model_unavailable', 'warning',
-          `Configured ${c.tier} model "${c.id}" is in FreeLLMAPI's catalog but unavailable (${c.unavailable_reason ?? 'no reason given'})`,
-          'routing vs GET /v1/models');
+          `Configured ${c.tier} model "${c.id}" is in ${catalogName}'s catalog but unavailable (${c.unavailable_reason ?? 'no reason given'})`,
+          `routing vs ${catalogSource}`);
       }
     }
   }
@@ -147,7 +273,7 @@ function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }
   // Only meaningful when every tier names a concrete model. A router id
   // ("auto") serves a different underlying model per request BY DESIGN, so a
   // served model that differs from it is the router working, not drift.
-  const configured = TIERS.map((t) => routing?.[t]).filter(Boolean);
+  const configured = routedModels ?? TIERS.map((t) => routing?.[t]).filter(Boolean);
   const anyRouter = configured.some((id) => gateway.isRouterModel(id));
   const served = Array.isArray(served24h) ? served24h : [];
   if (served.length && configured.length && !anyRouter) {
@@ -175,7 +301,7 @@ function reconcile({ routing, served24h, probe, verdict, obs, now = Date.now() }
     // no models verifies nothing about a concrete model id.
     catalog: catalogReadable && configuredStates.every((c) => c.in_catalog !== null),
     traffic: served.length > 0,
-    gateway: probe?.kind === 'freellmapi'
+    gateway: (probe?.kind === 'freellmapi' || opencodeEngine)
       && [STATUS.HEALTHY, STATUS.DEGRADED, STATUS.WARNING].includes(verdict?.status),
   };
 
@@ -207,6 +333,11 @@ async function collectPlatformWide() {
     return unavailable(NAME, `No AI provider is configured. ${engines.configurationProblem(active.snapshot)}`, true);
   }
 
+  const snapshot = active.snapshot;
+  const opencodeEngine = snapshot.active_engine === 'opencode';
+  const probePromise = opencodeEngine
+    ? opencodeProbe(active.engine, snapshot)
+    : gateway.probe();
   const [today, overrideRow, recent, last, served24h, monthCost, quotaSettings, probe] = await Promise.all([
     optional(async () => {
       const { rows } = await pool.query(`
@@ -290,14 +421,19 @@ async function collectPlatformWide() {
     optional(() => aiQuota.loadSettings()),
     // Capped well inside this card's own 5s deadline. A gateway that is
     // black-holed must cost the AI card its gateway half, not the whole card —
-    // the freellmapi card reports the hang itself.
-    withTimeout(gateway.probe(), GATEWAY_WAIT_MS),
+    // the freellmapi card reports the hang itself. When OpenCode is active the
+    // probe above reads its runtime/catalogue instead of AI_BASE_URL.
+    withTimeout(probePromise, GATEWAY_WAIT_MS),
   ]);
 
-  const routing = effectiveRouting(overrideRow);
-  const verdict = probe
-    ? gateway.grade(probe)
-    : { status: STATUS.UNAVAILABLE, reason: `The gateway probe did not finish within ${GATEWAY_WAIT_MS}ms` };
+  const routing = opencodeEngine
+    ? opencodeRouting(snapshot, probe?.chain ?? null)
+    : effectiveRouting(overrideRow);
+  const verdict = opencodeEngine
+    ? opencodeVerdict(probe, snapshot)
+    : (probe
+      ? gateway.grade(probe)
+      : { status: STATUS.UNAVAILABLE, reason: `The gateway probe did not finish within ${GATEWAY_WAIT_MS}ms` });
   const obs = observations.summary();
 
   const hourRequests = recent?.requests ?? null;
@@ -320,10 +456,14 @@ async function collectPlatformWide() {
     cost_is_floor: today?.cost_is_floor ?? false,
   };
 
-  const reconciliation = reconcile({ routing, served24h, probe, verdict, obs });
+  const reconciliation = reconcile({
+    routing, served24h, probe, verdict, obs,
+    snapshot,
+    routedModels: opencodeEngine && probe?.chain ? probe.chain.map((step) => step.model) : null,
+  });
 
   const data = {
-    engine: active.snapshot.active_engine,
+    engine: snapshot.active_engine,
     routing,
     // Which model actually served the most recent returned request — never
     // the configured one. Null when nothing has ever been served.

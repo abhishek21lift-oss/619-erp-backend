@@ -52,7 +52,30 @@ const { scrubBounded } = require('../../lib/secretScrub');
  * scrubbed and bounded. The gateway is then asked about itself, fresh, because
  * "every model failed" and "the gateway is down" call for different fixes.
  */
-async function diagnoseAiFailure(err, { asked, gatewayInfo, latencyMs }) {
+async function diagnoseOpenCodeGateway(snapshot) {
+  try {
+    const engines = require('../../lib/ai/engines');
+    const { engine } = engines.active(snapshot);
+    const health = await engine.health();
+    if (!health || health.ok !== true) {
+      return {
+        kind: 'opencode', status: 'critical',
+        reason: health?.problem || `OpenCode runtime is ${health?.state || 'unavailable'}`,
+      };
+    }
+    if (snapshot.opencode_policy_ack !== true) {
+      return {
+        kind: 'opencode', status: 'critical',
+        reason: 'OpenCode provider privacy/commercial policy has not been acknowledged by an operator',
+      };
+    }
+    return { kind: 'opencode', status: 'healthy', reason: null };
+  } catch {
+    return { kind: 'opencode', status: 'unavailable', reason: 'The OpenCode runtime could not be checked' };
+  }
+}
+
+async function diagnoseAiFailure(err, { asked, gatewayInfo, latencyMs, snapshot = null }) {
   const secrets = [aiConfig.apiKey()];
   const raw = Array.isArray(err?.errors) && err.errors.length
     ? err.errors
@@ -71,12 +94,16 @@ async function diagnoseAiFailure(err, { asked, gatewayInfo, latencyMs }) {
   });
 
   let gatewayState = null;
-  try {
-    const p = await aiGateway.probe({ fresh: true });
-    const v = aiGateway.grade(p);
-    gatewayState = { kind: p.kind, status: v.status, reason: v.reason };
-  } catch {
-    gatewayState = { kind: null, status: 'unavailable', reason: 'The gateway could not be probed' };
+  if (snapshot?.active_engine === 'opencode') {
+    gatewayState = await diagnoseOpenCodeGateway(snapshot);
+  } else {
+    try {
+      const p = await aiGateway.probe({ fresh: true });
+      const v = aiGateway.grade(p);
+      gatewayState = { kind: p.kind, status: v.status, reason: v.reason };
+    } catch {
+      gatewayState = { kind: null, status: 'unavailable', reason: 'The gateway could not be probed' };
+    }
   }
 
   const classes = [...new Set(attempts.map((a) => a.error_class))];
@@ -376,14 +403,17 @@ const COMMANDS = {
       const asked = snapshot.active_engine === 'opencode'
         ? { model: snapshot.opencode_model || 'auto', tier: 'primary' }
         : resolveModel('chat');
-      const base = aiGateway.describeBase();
-      const gatewayInfo = { endpoint: base.ok ? base.endpoint : null, openrouter: base.ok ? base.isOpenRouter : null };
+      const base = snapshot.active_engine === 'opencode' ? null : aiGateway.describeBase();
+      const gatewayInfo = snapshot.active_engine === 'opencode'
+        ? { endpoint: null, openrouter: null, kind: 'opencode' }
+        : { endpoint: base.ok ? base.endpoint : null, openrouter: base.ok ? base.isOpenRouter : null };
       const t0 = Date.now();
       try {
         const res = await routedChat({
           intent: 'chat',
           messages: [{ role: 'user', content: 'Reply with the single word: ready' }],
           max_tokens: 10,
+          snapshot,
         });
         return {
           ok: true,
@@ -407,7 +437,7 @@ const COMMANDS = {
         // The operator gets a precise, SAFE diagnosis: each attempt's class and
         // status, and what the gateway says about itself right now. Error text
         // is scrubbed; the audit row records only the summary line.
-        const diagnosis = await diagnoseAiFailure(err, { asked, gatewayInfo, latencyMs: Date.now() - t0 });
+        const diagnosis = await diagnoseAiFailure(err, { asked, gatewayInfo, latencyMs: Date.now() - t0, snapshot });
         const e = new Error(diagnosis.summary);
         e.output = diagnosis;
         throw e;
@@ -423,6 +453,10 @@ const COMMANDS = {
     blastRadius: 'Read-only. Four GET requests to the internal gateway. No AI request, no tokens.',
     cooldownMs: 10_000,
     get unavailable() {
+      const engineSettings = require('../../lib/ai/engineSettings');
+      if (engineSettings.snapshot().active_engine === 'opencode') {
+        return 'OpenCode is the active AI engine; FreeLLMAPI is not in the request path.';
+      }
       if (!aiConfig.isConfigured()) return aiConfig.configurationProblem();
       const base = aiGateway.describeBase();
       if (!base.ok) return base.reason;

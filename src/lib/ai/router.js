@@ -69,7 +69,7 @@ function buildAllModelsFailed(primaryErr, attempts) {
  * Throws ALL_MODELS_FAILED with { primary_error, fallback_error, errors }.
  */
 async function routedChat(args) {
-  const snapshot = engineSettings.snapshot();
+  const snapshot = args.snapshot || engineSettings.snapshot();
   if (snapshot.active_engine === 'opencode') {
     return routedChatOpenCode(args, snapshot);
   }
@@ -209,7 +209,7 @@ async function* relay(gen) {
 }
 
 async function* routedStream(args) {
-  const snapshot = engineSettings.snapshot();
+  const snapshot = args.snapshot || engineSettings.snapshot();
   if (snapshot.active_engine === 'opencode') {
     return yield* routedStreamOpenCode(args, snapshot);
   }

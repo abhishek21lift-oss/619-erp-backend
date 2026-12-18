@@ -19,9 +19,15 @@
 
 const pool = require('../../db/pool');
 const gateway = require('../../lib/ai/gateway');
+const engines = require('../../lib/ai/engines');
+const opencode = require('../../lib/ai/engines/opencode');
 const { models: aiModels } = require('../../lib/ai/models');
 
 const TIERS = ['primary', 'secondary', 'fallback'];
+
+function errText(err, fallback = 'unknown error') {
+  return String(err?.message || err || fallback).slice(0, 200);
+}
 
 async function usageByModel() {
   try {
@@ -48,6 +54,10 @@ let lastFreshAt = 0;
 async function modelInventory({ fresh = false, now = Date.now() } = {}) {
   const honourFresh = fresh && now - lastFreshAt >= FRESH_FLOOR_MS;
   if (honourFresh) lastFreshAt = now;
+  const { snapshot, engine } = engines.active();
+  if (snapshot.active_engine === 'opencode') {
+    return opencodeInventory({ snapshot, engine, honourFresh });
+  }
   const [p, usage] = await Promise.all([gateway.probe({ fresh: honourFresh }), usageByModel()]);
   const verdict = gateway.grade(p);
 
@@ -81,6 +91,91 @@ async function modelInventory({ fresh = false, now = Date.now() } = {}) {
     // Models this database saw serve traffic that the catalog does not list:
     // retired upstream, renamed, or served by a different gateway than this one.
     served_not_in_catalog: catalog?.models && usage
+      ? [...usage.values()].filter((u) => u.model && !listed.has(u.model))
+        .map((u) => ({ id: u.model, last_used_at: u.last_used_at, requests_30d: u.requests_30d }))
+      : null,
+  };
+}
+
+async function opencodeInventory({ snapshot, engine, honourFresh }) {
+  const readChain = engine.resolveChainFromCatalog || opencode.resolveChainFromCatalog;
+  const [healthRes, catalogRes, usage] = await Promise.all([
+    Promise.resolve().then(() => engine.health()).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error })
+    ),
+    Promise.resolve().then(() => engine.listModels({ fresh: honourFresh })).then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error })
+    ),
+    usageByModel(),
+  ]);
+  const health = healthRes.ok ? healthRes.value : null;
+  const models = catalogRes.ok && Array.isArray(catalogRes.value) && catalogRes.value.length
+    ? catalogRes.value : null;
+
+  let chain = null;
+  let chainError = null;
+  if (models && snapshot.opencode_policy_ack === true) {
+    try { chain = readChain(models, snapshot); }
+    catch (error) { chainError = error; }
+  } else if (snapshot.opencode_policy_ack !== true) {
+    chainError = new Error('OpenCode provider privacy/commercial policy has not been acknowledged by an operator');
+  }
+
+  let status = 'healthy';
+  let reason = null;
+  if (!healthRes.ok || !health || health.ok !== true) {
+    status = 'critical';
+    reason = healthRes.ok
+      ? (health?.problem || `OpenCode runtime is ${health?.state || 'unavailable'}`)
+      : errText(healthRes.error, 'OpenCode health check failed');
+  } else if (chainError) {
+    status = 'critical';
+    reason = errText(chainError, 'No eligible OpenCode model is available');
+  } else if (!models) {
+    status = 'critical';
+    reason = catalogRes.ok
+      ? 'OpenCode model catalogue is empty'
+      : errText(catalogRes.error, 'OpenCode model catalogue could not be loaded');
+  }
+
+  const tiersById = new Map();
+  for (const step of chain ?? []) {
+    const tiers = tiersById.get(step.model) ?? [];
+    if (!tiers.includes(step.tier)) tiers.push(step.tier);
+    tiersById.set(step.model, tiers);
+  }
+  const listed = new Set((models ?? []).map((m) => m.id));
+  const primary = chain?.[0]?.model ?? snapshot.opencode_model ?? null;
+  const fallback = (chain ?? []).find((step) => step.tier === 'fallback')?.model ?? null;
+
+  return {
+    gateway: { kind: 'opencode', endpoint: null, status, reason },
+    checked_at: health?.checked_at || new Date().toISOString(),
+    source: models ? 'OpenCode runtime (/api/model)' : null,
+    exposed: Boolean(models),
+    reason,
+    usage_readable: usage !== null,
+    configured: [
+      { tier: 'primary', id: primary, router: false },
+      { tier: 'secondary', id: null, router: false },
+      { tier: 'fallback', id: fallback, router: false },
+    ],
+    models: models ? models.map((m) => {
+      const problem = opencode.eligibilityProblem(m, snapshot);
+      return {
+        ...m,
+        provider: m.providerID || m.provider || null,
+        available: problem === null,
+        unavailable_reason: problem,
+        configured_tiers: tiersById.get(m.id) ?? [],
+        last_used_at: usage ? (usage.get(m.id)?.last_used_at ?? null) : null,
+        requests_30d: usage ? (usage.get(m.id)?.requests_30d ?? 0) : null,
+      };
+    }) : null,
+    routers: models ? [] : null,
+    served_not_in_catalog: models && usage
       ? [...usage.values()].filter((u) => u.model && !listed.has(u.model))
         .map((u) => ({ id: u.model, last_used_at: u.last_used_at, requests_30d: u.requests_30d }))
       : null,

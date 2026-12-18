@@ -52,6 +52,7 @@ const request = require('supertest');
 const express = require('express');
 const pool = require('../db/pool');
 const { routedStream, routedChat } = require('../lib/ai/router');
+const engineSettings = require('../lib/ai/engineSettings');
 const { logUsage } = require('../lib/ai/usage');
 const { embedText } = require('../lib/ai/embeddings');
 
@@ -254,6 +255,7 @@ beforeEach(() => {
   mockLogWarn.mockClear();
   mockLogError.mockClear();
   mockUser = { id: 'u1', role: 'trainer', organization_id: 'org-1' };
+  engineSettings._setCache(null);
 });
 
 describe('workout/generate', () => {
@@ -1648,5 +1650,134 @@ describe('workout/context: the interview answer reaches the facts', () => {
       origin: 'recorded',
     });
     expect(res.body.data_quality.blocking).not.toContain('training_days');
+  });
+});
+
+// ── Dual-engine audit F4/F7: operation-scoped engine + honest initial meta ──
+describe('dual-engine operation snapshot and initial stream meta', () => {
+  const dietDB = {
+    'FROM pt_lifestyle_assessments WHERE client_id=$1': [{
+      activity_level: 'moderate', meal_frequency: null, food_preferences: ['vegan_friendly'],
+    }],
+    'FROM pt_nutrition_assessments WHERE client_id=$1': [{
+      diet_preferences: ['vegetarian'], food_allergies: ['peanuts'],
+      foods_to_avoid: ['deep fried'], meals_per_day: 5,
+      nutrition_budget: 'high', medical_conditions: ['asthma'],
+    }],
+    'client_fitness_profiles': [{
+      goal: 'weight_loss', height_cm: 158.5, diet_preference: 'vegan',
+    }],
+  };
+
+  function streamChunksNoMeta(chunks) {
+    return (async function* () {
+      for (const c of chunks) yield c;
+      return null;
+    })();
+  }
+
+  test('F4: diet stream, repair and revision all share the operation snapshot after a mid-request engine switch', async () => {
+    mockQueries(dietDB);
+    engineSettings._setCache({
+      active_engine: 'openrouter', config_version: 2, opencode_policy_ack: false,
+    });
+    routedStream.mockImplementationOnce(() => {
+      // Operator flips the switch while the first stream is in flight.
+      engineSettings._setCache({
+        active_engine: 'opencode', config_version: 9,
+        opencode_policy_ack: true, opencode_model: 'oc/9',
+      });
+      return streamChunks(['not valid json']);
+    });
+    const missing = {
+      ...DIET_PLAN,
+      meals: DIET_PLAN.meals.filter((m) => m.slot !== 'snack_am'),
+    };
+    routedChat
+      .mockResolvedValueOnce({ content: JSON.stringify(missing), model: 'primary-model', usage: {} })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({ ...DIET_PLAN, knowledge_citations: [1] }),
+        model: 'primary-model', usage: {},
+      });
+
+    const res = await request(app).post('/api/ai/diet/generate').send({ client_id: 'client-1' });
+
+    expect(res.status).toBe(200);
+    const streamSnapshot = routedStream.mock.calls[0][0].snapshot;
+    expect(streamSnapshot).toMatchObject({ active_engine: 'openrouter', config_version: 2 });
+    expect(routedChat.mock.calls.length).toBeGreaterThanOrEqual(2);
+    for (const [callArgs] of routedChat.mock.calls) {
+      expect(callArgs.snapshot).toBe(streamSnapshot);
+      expect(callArgs.snapshot.active_engine).toBe('openrouter');
+      expect(callArgs.snapshot.config_version).toBe(2);
+    }
+    expect(engineSettings.snapshot().active_engine).toBe('opencode');
+  });
+
+  test('F4: workout stream, repair and critique all share the operation snapshot after a mid-request engine switch', async () => {
+    mockQueries({});
+    engineSettings._setCache({
+      active_engine: 'openrouter', config_version: 4, opencode_policy_ack: false,
+    });
+    routedStream.mockImplementationOnce(() => {
+      engineSettings._setCache({
+        active_engine: 'opencode', config_version: 10,
+        opencode_policy_ack: true, opencode_model: 'oc/10',
+      });
+      return streamChunks(['not valid json']);
+    });
+    routedChat.mockResolvedValue({
+      content: JSON.stringify(WORKOUT_PLAN), model: 'primary-model', usage: {},
+    });
+
+    const res = await request(app).post('/api/ai/workout/generate').send(SPOOFED_BODY);
+
+    expect(res.status).toBe(200);
+    const streamSnapshot = routedStream.mock.calls[0][0].snapshot;
+    expect(streamSnapshot).toMatchObject({ active_engine: 'openrouter', config_version: 4 });
+    expect(routedChat.mock.calls.length).toBeGreaterThanOrEqual(2); // repair + critique
+    for (const [callArgs] of routedChat.mock.calls) {
+      expect(callArgs.snapshot).toBe(streamSnapshot);
+      expect(callArgs.snapshot.active_engine).toBe('openrouter');
+      expect(callArgs.snapshot.config_version).toBe(4);
+    }
+    expect(engineSettings.snapshot().active_engine).toBe('opencode');
+  });
+
+  test('F7: OpenCode active initial meta names the configured OpenCode model and provider', async () => {
+    mockQueries(dietDB);
+    const prevEnv = {
+      OPENCODE_BASE_URL: process.env.OPENCODE_BASE_URL,
+      OPENCODE_PASSWORD: process.env.OPENCODE_PASSWORD,
+    };
+    process.env.OPENCODE_BASE_URL = 'http://127.0.0.1:4096';
+    process.env.OPENCODE_PASSWORD = 'test-password';
+    try {
+      engineSettings._setCache({
+        active_engine: 'opencode', config_version: 3,
+        opencode_policy_ack: true, opencode_model: 'oc/7',
+      });
+      // No meta returned: the route must fall back to the engine-aware initial meta.
+      routedStream.mockReturnValue(streamChunksNoMeta([JSON.stringify(DIET_PLAN)]));
+
+      const res = await request(app).post('/api/ai/diet/generate').send({ client_id: 'client-1' });
+
+      expect(res.status).toBe(200);
+      expect(routedStream.mock.calls[0][0].snapshot).toMatchObject({
+        active_engine: 'opencode', opencode_model: 'oc/7',
+      });
+      const done = donePayloadOf(res.text);
+      expect(done.model).toBe('oc/7');
+      expect(done.tier).toBe('primary');
+      expect(done.used_fallback).toBe(false);
+      expect(logUsage).toHaveBeenCalledWith(expect.objectContaining({
+        model: 'oc/7', provider: 'opencode', intent_type: 'diet',
+      }));
+    } finally {
+      for (const [key, value] of Object.entries(prevEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });
