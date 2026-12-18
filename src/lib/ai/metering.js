@@ -66,6 +66,9 @@ function meteredChat(req, intent_type, chat) {
       // caller or model said (phase-4 S-4).
       organization_id: req.user?.organization_id ?? null,
       model: result?.model,
+      // Honest attribution: OpenCode rows carry provider 'opencode', while the
+      // OpenRouter path keeps deriving its provider from AI_BASE_URL.
+      provider: result?.provider ?? undefined,
       intent_type,
       ...usageFields(result?.usage, result?.content),
       latency_ms: result?.latency_ms ?? 0,

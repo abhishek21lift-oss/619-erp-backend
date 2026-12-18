@@ -1,6 +1,13 @@
 'use strict';
-const { chatCompletion, streamCompletion } = require('./openrouter');
+// Unified AI orchestrator. The exclusive global switch in engineSettings
+// decides which engine serves this request; the snapshot is read ONCE here so
+// an operator switching engines never changes the engine under a request that
+// is already in flight. There is no cross-engine fallback: an OpenRouter
+// failure falls back only to OpenRouter models, an OpenCode failure only to
+// OpenCode models.
 const { resolveModel, getFallbackChain } = require('./models');
+const engineSettings = require('./engineSettings');
+const engines = require('./engines');
 const logger = require('../logger');
 
 /**
@@ -56,17 +63,27 @@ function buildAllModelsFailed(primaryErr, attempts) {
 }
 
 /**
- * Non-streaming chat completion with automatic fallback routing.
- * Returns { content, usage, model, tier, intent, latency_ms, used_fallback }
+ * Non-streaming chat completion with automatic same-engine fallback routing.
+ * Returns { content, usage, model, tier, intent, latency_ms, used_fallback,
+ * engine, provider }.
  * Throws ALL_MODELS_FAILED with { primary_error, fallback_error, errors }.
  */
-async function routedChat({ intent, messages, temperature, max_tokens, timeout }) {
+async function routedChat(args) {
+  const snapshot = engineSettings.snapshot();
+  if (snapshot.active_engine === 'opencode') {
+    return routedChatOpenCode(args, snapshot);
+  }
+  return routedChatOpenRouter(args, snapshot);
+}
+
+async function routedChatOpenRouter({ intent, messages, temperature, max_tokens, timeout }, snapshot) {
+  const adapter = engines.engineFor('openrouter');
   const { model, tier } = resolveModel(intent);
   const chain = chainFor(tier, model, intent);
 
   try {
-    const result = await chatCompletion({ model, messages, temperature, max_tokens, timeout });
-    return { ...result, intent, tier, used_fallback: false };
+    const result = await adapter.chat({ model, messages, temperature, max_tokens, timeout, snapshot });
+    return { ...result, intent, tier, used_fallback: false, engine: 'openrouter' };
   } catch (primaryErr) {
     if (!isRetryable(primaryErr)) {
       logger.warn(
@@ -81,9 +98,12 @@ async function routedChat({ intent, messages, temperature, max_tokens, timeout }
     const attempts = [{ model, tier, err: primaryErr }];
     for (const step of chain) {
       try {
-        const result = await chatCompletion({ model: step.model, messages, temperature, max_tokens, timeout });
-        logger.info({ model: step.model, tier: step.tier, intent }, 'ai_fallback_success');
-        return { ...result, intent, tier: step.tier, used_fallback: true, original_error: primaryErr.message };
+        const result = await adapter.chat({ model: step.model, messages, temperature, max_tokens, timeout, snapshot });
+        logger.info({ model: step.model, tier: step.tier, intent, engine: 'openrouter' }, 'ai_fallback_success');
+        return {
+          ...result, intent, tier: step.tier, used_fallback: true,
+          original_error: primaryErr.message, engine: 'openrouter',
+        };
       } catch (fbErr) {
         if (!isRetryable(fbErr)) {
           logger.warn(
@@ -101,8 +121,67 @@ async function routedChat({ intent, messages, temperature, max_tokens, timeout }
   }
 }
 
+async function routedChatOpenCode({ intent, messages, temperature, max_tokens, timeout }, snapshot) {
+  const adapter = engines.engineFor('opencode');
+  const chain = await adapter.resolveChain(snapshot);
+  const primary = chain[0];
+  const fallbacks = chain.slice(1);
+  if (!primary) {
+    const err = new Error('No eligible OpenCode model is available under the current policy');
+    err.code = 'NO_ELIGIBLE_MODEL';
+    err.status = 503;
+    throw err;
+  }
+
+  try {
+    const result = await adapter.chat({
+      model: primary.model, messages, temperature, max_tokens, timeout, snapshot,
+    });
+    return {
+      ...result, intent, tier: 'primary', used_fallback: false,
+      engine: 'opencode', provider: 'opencode',
+    };
+  } catch (primaryErr) {
+    if (!isRetryable(primaryErr)) {
+      logger.warn(
+        { model: primary.model, tier: 'primary', intent, engine: 'opencode', status: primaryErr.status ?? null, code: primaryErr.code ?? null },
+        'ai_primary_not_retryable'
+      );
+      throw primaryErr;
+    }
+
+    logger.warn({ model: primary.model, tier: 'primary', intent, engine: 'opencode', err: primaryErr.message }, 'ai_primary_failed');
+
+    const attempts = [{ model: primary.model, tier: 'primary', err: primaryErr }];
+    for (const step of fallbacks) {
+      try {
+        const result = await adapter.chat({
+          model: step.model, messages, temperature, max_tokens, timeout, snapshot,
+        });
+        logger.info({ model: step.model, tier: 'fallback', intent, engine: 'opencode' }, 'ai_fallback_success');
+        return {
+          ...result, intent, tier: 'fallback', used_fallback: true,
+          original_error: primaryErr.message, engine: 'opencode', provider: 'opencode',
+        };
+      } catch (fbErr) {
+        if (!isRetryable(fbErr)) {
+          logger.warn(
+            { model: step.model, tier: 'fallback', engine: 'opencode', status: fbErr.status ?? null, code: fbErr.code ?? null },
+            'ai_fallback_not_retryable'
+          );
+          throw fbErr;
+        }
+        attempts.push({ model: step.model, tier: 'fallback', err: fbErr });
+        logger.error({ model: step.model, tier: 'fallback', engine: 'opencode', err: fbErr.message }, 'ai_fallback_failed');
+      }
+    }
+
+    throw buildAllModelsFailed(primaryErr, attempts);
+  }
+}
+
 /**
- * Streaming chat completion with automatic fallback routing.
+ * Streaming chat completion with automatic same-engine fallback routing.
  * Yields SSE-ready string chunks. Returns metadata as generator return value.
  */
 
@@ -129,16 +208,25 @@ async function* relay(gen) {
   return yield* gen;
 }
 
-async function* routedStream({ intent, messages, temperature, max_tokens, timeout, signal, fallbackNotice = true }) {
+async function* routedStream(args) {
+  const snapshot = engineSettings.snapshot();
+  if (snapshot.active_engine === 'opencode') {
+    return yield* routedStreamOpenCode(args, snapshot);
+  }
+  return yield* routedStreamOpenRouter(args, snapshot);
+}
+
+async function* routedStreamOpenRouter({ intent, messages, temperature, max_tokens, timeout, signal, fallbackNotice = true }, snapshot) {
   // A caller who hung up before we started should not open a provider
   // connection at all — and must never reach a fallback model.
   if (signal?.aborted) throw abortedError();
 
+  const adapter = engines.engineFor('openrouter');
   const { model, tier } = resolveModel(intent);
   const chain = chainFor(tier, model, intent);
 
   try {
-    const gen = streamCompletion({ model, messages, temperature, max_tokens, timeout, signal });
+    const gen = adapter.stream({ model, messages, temperature, max_tokens, timeout, signal, snapshot });
     const meta = yield* relay(gen);
     return {
       // The model that ANSWERED, falling back to the one requested when the
@@ -152,6 +240,8 @@ async function* routedStream({ intent, messages, temperature, max_tokens, timeou
       latency_ms: meta?.latency_ms ?? null,
       // Which upstream the gateway says answered (FreeLLMAPI's X-Routed-Via).
       routed_via: meta?.routed_via ?? null,
+      engine: 'openrouter',
+      provider: meta?.provider ?? null,
     };
   } catch (primaryErr) {
     // Caller aborted — rethrow AI_ABORTED, never try a fallback. If the
@@ -180,7 +270,7 @@ async function* routedStream({ intent, messages, temperature, max_tokens, timeou
       }
 
       try {
-        const gen = streamCompletion({ model: step.model, messages, temperature, max_tokens, timeout, signal });
+        const gen = adapter.stream({ model: step.model, messages, temperature, max_tokens, timeout, signal, snapshot });
         const meta = yield* relay(gen);
         return {
           model: (meta && meta.model) || step.model,
@@ -189,6 +279,8 @@ async function* routedStream({ intent, messages, temperature, max_tokens, timeou
           usage: meta?.usage ?? null,
           latency_ms: meta?.latency_ms ?? null,
           routed_via: meta?.routed_via ?? null,
+          engine: 'openrouter',
+          provider: meta?.provider ?? null,
         };
       } catch (fbErr) {
         // Caller aborted during fallback — rethrow immediately
@@ -203,6 +295,90 @@ async function* routedStream({ intent, messages, temperature, max_tokens, timeou
         }
         attempts.push({ model: step.model, tier: step.tier, err: fbErr });
         logger.error({ model: step.model, tier: step.tier, err: fbErr.message }, 'ai_stream_fallback_failed');
+      }
+    }
+
+    throw buildAllModelsFailed(primaryErr, attempts);
+  }
+}
+
+async function* routedStreamOpenCode({ intent, messages, temperature, max_tokens, timeout, signal, fallbackNotice = true }, snapshot) {
+  if (signal?.aborted) throw abortedError();
+
+  const adapter = engines.engineFor('opencode');
+  const chain = await adapter.resolveChain(snapshot);
+  const primary = chain[0];
+  const fallbacks = chain.slice(1);
+  if (!primary) {
+    const err = new Error('No eligible OpenCode model is available under the current policy');
+    err.code = 'NO_ELIGIBLE_MODEL';
+    err.status = 503;
+    throw err;
+  }
+
+  try {
+    const gen = adapter.stream({
+      model: primary.model, messages, temperature, max_tokens, timeout, signal, snapshot,
+    });
+    const meta = yield* relay(gen);
+    return {
+      model: (meta && meta.model) || primary.model,
+      requested_model: primary.model,
+      tier: 'primary', intent, used_fallback: false,
+      usage: meta?.usage ?? null,
+      latency_ms: meta?.latency_ms ?? null,
+      routed_via: null,
+      engine: 'opencode',
+      provider: 'opencode',
+      ...(meta?.finish ? { finish: meta.finish } : {}),
+    };
+  } catch (primaryErr) {
+    if (signal?.aborted) throw abortedError();
+    if (primaryErr?.code === 'AI_ABORTED') throw primaryErr;
+    if (!isRetryable(primaryErr)) {
+      logger.warn(
+        { model: primary.model, tier: 'primary', intent, engine: 'opencode', status: primaryErr.status ?? null, code: primaryErr.code ?? null },
+        'ai_stream_primary_not_retryable'
+      );
+      throw primaryErr;
+    }
+
+    logger.warn({ model: primary.model, tier: 'primary', intent, engine: 'opencode', err: primaryErr.message }, 'ai_stream_primary_failed');
+
+    const attempts = [{ model: primary.model, tier: 'primary', err: primaryErr }];
+    for (const step of fallbacks) {
+      if (signal?.aborted) throw abortedError();
+      if (fallbackNotice) {
+        yield '\n\n[Retrying with backup model…]\n\n';
+      }
+      try {
+        const gen = adapter.stream({
+          model: step.model, messages, temperature, max_tokens, timeout, signal, snapshot,
+        });
+        const meta = yield* relay(gen);
+        return {
+          model: (meta && meta.model) || step.model,
+          requested_model: step.model,
+          tier: 'fallback', intent, used_fallback: true,
+          usage: meta?.usage ?? null,
+          latency_ms: meta?.latency_ms ?? null,
+          routed_via: null,
+          engine: 'opencode',
+          provider: 'opencode',
+          ...(meta?.finish ? { finish: meta.finish } : {}),
+        };
+      } catch (fbErr) {
+        if (signal?.aborted) throw abortedError();
+        if (fbErr?.code === 'AI_ABORTED') throw fbErr;
+        if (!isRetryable(fbErr)) {
+          logger.warn(
+            { model: step.model, tier: 'fallback', engine: 'opencode', status: fbErr.status ?? null, code: fbErr.code ?? null },
+            'ai_stream_fallback_not_retryable'
+          );
+          throw fbErr;
+        }
+        attempts.push({ model: step.model, tier: 'fallback', err: fbErr });
+        logger.error({ model: step.model, tier: 'fallback', engine: 'opencode', err: fbErr.message }, 'ai_stream_fallback_failed');
       }
     }
 

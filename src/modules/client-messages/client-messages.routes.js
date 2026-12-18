@@ -14,7 +14,7 @@ const { orgIdOf } = require('../../lib/tenant-db');
 const { requireFeature } = require('../../lib/features');
 const { aiLimiter } = require('../../middleware/aiRateLimit');
 const { requireAiQuota } = require('../../lib/aiQuota');
-const aiConfig = require('../../lib/ai/config');
+const engines = require('../../lib/ai/engines');
 const svc = require('./client-messages.service');
 const draft = require('./client-messages.draft');
 
@@ -56,9 +56,9 @@ router.post('/:clientId/ai-draft',
     const client = await svc.studioClient(orgId, req.params.clientId);
     if (!client) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found.' } });
 
-    if (!aiConfig.isConfigured()) {
+    if (!engines.isConfigured()) {
       return res.status(501).json({
-        error: { code: 'AI_NOT_CONFIGURED', message: aiConfig.configurationProblem() },
+        error: { code: 'AI_NOT_CONFIGURED', message: engines.configurationProblem() },
       });
     }
 

@@ -36,7 +36,7 @@
 
 const { STATUS, result, unavailable } = require('../registry');
 const pool = require('../../../db/pool');
-const aiConfig = require('../../../lib/ai/config');
+const engines = require('../../../lib/ai/engines');
 const aiSettings = require('../../../lib/ai/settings');
 const { models: aiModels } = require('../../../lib/ai/models');
 const gateway = require('../../../lib/ai/gateway');
@@ -199,11 +199,12 @@ function collect() {
 }
 
 async function collectPlatformWide() {
-  if (!aiConfig.isConfigured()) {
-    // `expected: true` — the probe answered. There is no provider key, so no AI
-    // request can be made: a capability this deployment has not wired up, not
-    // a blind spot. See snapshot.service.js observabilityOf().
-    return unavailable(NAME, `No AI provider is configured. ${aiConfig.configurationProblem()}`, true);
+  const active = engines.active();
+  if (!engines.isConfigured(active.snapshot)) {
+    // `expected: true` — the probe answered. The active engine is not
+    // configured, so no AI request can be made: a capability this deployment
+    // has not wired up, not a blind spot. See snapshot.service.js observabilityOf().
+    return unavailable(NAME, `No AI provider is configured. ${engines.configurationProblem(active.snapshot)}`, true);
   }
 
   const [today, overrideRow, recent, last, served24h, monthCost, quotaSettings, probe] = await Promise.all([
@@ -322,6 +323,7 @@ async function collectPlatformWide() {
   const reconciliation = reconcile({ routing, served24h, probe, verdict, obs });
 
   const data = {
+    engine: active.snapshot.active_engine,
     routing,
     // Which model actually served the most recent returned request — never
     // the configured one. Null when nothing has ever been served.

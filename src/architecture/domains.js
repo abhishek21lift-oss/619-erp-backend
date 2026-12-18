@@ -471,6 +471,10 @@ const DOMAINS = {
       // Operator-tunable console settings (migration 309): alert webhook and
       // host thresholds. Deployment state, not studio data.
       'platform_command_center_settings',
+      // Exclusive global AI engine switch, append-only switch/config audit,
+      // and model-catalogue cache (migration 315). Platform control plane,
+      // deny-all RLS with app_tenant revoked.
+      'ai_engine_settings', 'ai_engine_audit_log', 'ai_engine_model_cache',
       // DSAR and legal hold (migration 308). These name an organization, but
       // the row is the operator's record about that studio and is never read
       // or written by a tenant role — app_tenant is revoked and FORCE RLS

@@ -1147,6 +1147,10 @@ runMigrationsWithRetry()
     // leaves the cache empty, which means "use the environment variables",
     // which is what every deploy does anyway until an operator sets one.
     require('./lib/ai/settings').start();
+    // Same pattern for the exclusive engine switch: poll so a switch made on
+    // another instance reaches this one within one refresh interval, and the
+    // first request starts with the persisted choice.
+    require('./lib/ai/engineSettings').start();
 
     // ── Background workers (BullMQ, in-process) ───────────────────────────────
     // Single-process deployments run the queue workers inside the API process
@@ -1512,6 +1516,11 @@ runMigrationsWithRetry()
 
         server.close(async function() {
           try {
+            require('./lib/ai/settings').stop();
+            require('./lib/ai/engineSettings').stop();
+            // Stops the managed OpenCode runtime (if started) and removes its
+            // isolated temp workspace before the pool closes.
+            await require('./lib/ai/engines').stop();
             if (workers.length) {
               const { stopWorkers } = require('./workers');
               await stopWorkers();

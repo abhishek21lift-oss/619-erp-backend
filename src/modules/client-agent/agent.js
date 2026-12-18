@@ -213,6 +213,7 @@ async function ask({
     user_id: userId,
     organization_id: orgId,
     model: meta?.model || 'unknown',
+    provider: meta?.provider ?? undefined,
     intent_type: 'client_agent',
     ...usage,
     latency_ms: elapsed,
