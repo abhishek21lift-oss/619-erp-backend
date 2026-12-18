@@ -1746,25 +1746,38 @@ describe('dual-engine operation snapshot and initial stream meta', () => {
 
   test('F7: OpenCode active initial meta names the configured OpenCode model and provider', async () => {
     mockQueries(dietDB);
-    engineSettings._setCache({
-      active_engine: 'opencode', config_version: 3,
-      opencode_policy_ack: true, opencode_model: 'oc/7',
-    });
-    // No meta returned: the route must fall back to the engine-aware initial meta.
-    routedStream.mockReturnValue(streamChunksNoMeta([JSON.stringify(DIET_PLAN)]));
+    const prevEnv = {
+      OPENCODE_BASE_URL: process.env.OPENCODE_BASE_URL,
+      OPENCODE_PASSWORD: process.env.OPENCODE_PASSWORD,
+    };
+    process.env.OPENCODE_BASE_URL = 'http://127.0.0.1:4096';
+    process.env.OPENCODE_PASSWORD = 'test-password';
+    try {
+      engineSettings._setCache({
+        active_engine: 'opencode', config_version: 3,
+        opencode_policy_ack: true, opencode_model: 'oc/7',
+      });
+      // No meta returned: the route must fall back to the engine-aware initial meta.
+      routedStream.mockReturnValue(streamChunksNoMeta([JSON.stringify(DIET_PLAN)]));
 
-    const res = await request(app).post('/api/ai/diet/generate').send({ client_id: 'client-1' });
+      const res = await request(app).post('/api/ai/diet/generate').send({ client_id: 'client-1' });
 
-    expect(res.status).toBe(200);
-    expect(routedStream.mock.calls[0][0].snapshot).toMatchObject({
-      active_engine: 'opencode', opencode_model: 'oc/7',
-    });
-    const done = donePayloadOf(res.text);
-    expect(done.model).toBe('oc/7');
-    expect(done.tier).toBe('primary');
-    expect(done.used_fallback).toBe(false);
-    expect(logUsage).toHaveBeenCalledWith(expect.objectContaining({
-      model: 'oc/7', provider: 'opencode', intent_type: 'diet',
-    }));
+      expect(res.status).toBe(200);
+      expect(routedStream.mock.calls[0][0].snapshot).toMatchObject({
+        active_engine: 'opencode', opencode_model: 'oc/7',
+      });
+      const done = donePayloadOf(res.text);
+      expect(done.model).toBe('oc/7');
+      expect(done.tier).toBe('primary');
+      expect(done.used_fallback).toBe(false);
+      expect(logUsage).toHaveBeenCalledWith(expect.objectContaining({
+        model: 'oc/7', provider: 'opencode', intent_type: 'diet',
+      }));
+    } finally {
+      for (const [key, value] of Object.entries(prevEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });

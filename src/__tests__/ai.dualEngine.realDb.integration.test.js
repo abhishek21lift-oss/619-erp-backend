@@ -31,7 +31,7 @@ const MIGRATION_315 = fs.readFileSync(
   'utf8'
 );
 
-// Matches persistEngineModels() in modules/platform/super-admin/ai.js.
+// Matches persistEngineModels() in lib/ai/engineModelCache.js.
 const CACHE_REPLACE_SQL = `
   WITH removed AS (DELETE FROM ai_engine_model_cache WHERE engine = $1)
   INSERT INTO ai_engine_model_cache
