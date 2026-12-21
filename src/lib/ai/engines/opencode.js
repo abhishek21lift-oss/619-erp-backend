@@ -34,7 +34,11 @@ const { spawn } = require('child_process');
 const logger = require('../../logger');
 const engineSettings = require('../engineSettings');
 
-const DEFAULT_TIMEOUT_MS = 90_000;
+function defaultTimeoutMs(env = process.env) {
+  const n = parseInt(env.AI_OPENCODE_TIMEOUT_MS, 10);
+  return Number.isInteger(n) && n >= 1000 ? n : 90_000;
+}
+const DEFAULT_TIMEOUT_MS = defaultTimeoutMs();
 const CATALOG_TIMEOUT_MS = Math.max(1000, parseInt(process.env.AI_OPENCODE_CATALOG_TIMEOUT_MS, 10) || 20_000);
 const START_TIMEOUT_MS = parseInt(process.env.AI_OPENCODE_START_TIMEOUT_MS, 10) || 15_000;
 const MODEL_CACHE_MS = parseInt(process.env.AI_OPENCODE_MODEL_CACHE_MS, 10) || 60_000;
@@ -1155,6 +1159,7 @@ const _test = {
   mapUsage,
   resolveModelRef,
   maxFallbacks,
+  defaultTimeoutMs,
 };
 
 module.exports = {
