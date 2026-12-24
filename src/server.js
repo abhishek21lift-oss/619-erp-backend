@@ -1018,6 +1018,8 @@ app.use('/api/pt-os',            auth, requireTrainer, require('./modules/pt-os/
 app.use('/api/pt-os',            auth, requireTrainer, require('./modules/pt-os/parq.routes'));
 app.use('/api/pt-os',            auth, requireTrainer, require('./modules/pt-os/informed-consent.routes'));
 app.use('/api/pt-os',            auth, requireTrainer, require('./modules/pt-os/workout-log.routes'));
+// Trainer personal workout log: the trainer's own sessions, no client record.
+app.use('/api/pt-os',            auth, requireTrainer, require('./modules/pt-os/my-workout-log.routes'));
 // The intake journey and the Client Interview (migration 227).
 app.use('/api/pt-os',            auth, requireTrainer, require('./modules/pt-os/client-journey.routes'));
 // Workout generation: a reviewable draft, never a write.

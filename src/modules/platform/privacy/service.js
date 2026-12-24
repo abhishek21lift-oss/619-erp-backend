@@ -139,7 +139,8 @@ const EXPORT_SOURCES = [
     `SELECT * FROM pt_posture_assessments WHERE organization_id = $1
        AND ($2::text IS NULL OR client_id = $2)`],
   ['workout_sessions',
-    `SELECT * FROM workout_sessions WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
+    `SELECT * FROM workout_sessions WHERE organization_id = $1 AND client_id IS NOT NULL
+       AND ($2::text IS NULL OR client_id = $2)`],
   ['pt_informed_consents',
     `SELECT * FROM pt_informed_consents WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
   ['pt_parq_forms',
