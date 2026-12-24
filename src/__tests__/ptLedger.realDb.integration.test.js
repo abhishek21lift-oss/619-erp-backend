@@ -646,10 +646,13 @@ describeIf('PT session ledger, against a real database', () => {
   });
 
   it('reconciliation report is read-only and consistent across the database', async () => {
+    // Parallel Jest workers share this database; count only this suite's
+    // random organization so another ledger suite's inserts cannot race us.
     const before = await pool.query(
-      `SELECT (SELECT COUNT(*) FROM pt_terms)::int AS terms,
-              (SELECT COUNT(*) FROM pt_session_ledger)::int AS ledger,
-              (SELECT COUNT(*) FROM automation_outbox)::int AS outbox`
+      `SELECT (SELECT COUNT(*) FROM pt_terms WHERE organization_id = $1)::int AS terms,
+              (SELECT COUNT(*) FROM pt_session_ledger WHERE organization_id = $1)::int AS ledger,
+              (SELECT COUNT(*) FROM automation_outbox WHERE organization_id = $1)::int AS outbox`,
+      [ORG]
     );
     const report = await collectReconciliation(pool);
     expect(report.read_only).toBe(true);
@@ -661,9 +664,10 @@ describeIf('PT session ledger, against a real database', () => {
     expect(report.checks.ledger_consumptions_without_claim).toBe(0);
     expect(report.notes.join(' ')).toMatch(/No rows were modified/);
     const after = await pool.query(
-      `SELECT (SELECT COUNT(*) FROM pt_terms)::int AS terms,
-              (SELECT COUNT(*) FROM pt_session_ledger)::int AS ledger,
-              (SELECT COUNT(*) FROM automation_outbox)::int AS outbox`
+      `SELECT (SELECT COUNT(*) FROM pt_terms WHERE organization_id = $1)::int AS terms,
+              (SELECT COUNT(*) FROM pt_session_ledger WHERE organization_id = $1)::int AS ledger,
+              (SELECT COUNT(*) FROM automation_outbox WHERE organization_id = $1)::int AS outbox`,
+      [ORG]
     );
     expect(after.rows).toEqual(before.rows);
   });
