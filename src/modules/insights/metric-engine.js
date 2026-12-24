@@ -399,6 +399,7 @@ async function getUtilization({ orgId = null } = {}) {
                 AND status = 'completed'
             )::int AS last_month_completed
        FROM workout_sessions WHERE TRUE
+         AND client_id IS NOT NULL
          AND organization_id = $1`,
     [orgId]
   );

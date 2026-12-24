@@ -198,7 +198,7 @@ async function reopenCompletedStudioSession(db, { orgId, sessionId, actorId = nu
   const { rows } = await db.query(
     `SELECT id, client_id, status, source, pt_session_id
        FROM workout_sessions
-      WHERE id = $1 AND organization_id = $2
+      WHERE id = $1 AND organization_id = $2 AND source <> 'personal'
       FOR UPDATE`,
     [sessionId, orgId]
   );
@@ -353,7 +353,7 @@ async function recomputeAssignmentProgress(assignmentId, orgId, db = pool) {
 // PR timeline was mostly first attempts. With `sessionId`, a set is a record
 // only when this lift was also done in an EARLIER session; later sets in the
 // same session can still beat that history and are flagged as they do.
-async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseName, weight, reps, excludeSetId = null, sessionId = null, setType = 'working' }) {
+async function computePrFlags(client, { clientId, ownerUserId = null, orgId, exerciseId, exerciseName, weight, reps, excludeSetId = null, sessionId = null, setType = 'working' }) {
   const none = { is_pr_weight: false, is_pr_reps: false, is_pr_volume: false };
   // A warm-up is never a record, however heavy it is. Without this a heavy
   // warm-up single would flag as a PR and then be filtered out of every list
@@ -364,7 +364,10 @@ async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseNam
 
   const matchClause = exerciseId ? 'wse.exercise_id = $3' : 'lower(btrim(wse.exercise_name)) = lower(btrim($3))';
   const matchParam = exerciseId || exerciseName;
-  const params = [clientId, orgId, matchParam];
+  // A trainer's personal session has no client; compare against the owner's
+  // own history so their records do not leak into or from a client's log.
+  const subjectColumn = ownerUserId ? 'ws.owner_user_id' : 'ws.client_id';
+  const params = [ownerUserId || clientId, orgId, matchParam];
   let excludeClause = '';
   if (excludeSetId) { params.push(excludeSetId); excludeClause = `AND s.id != $${params.length}`; }
   params.push(sessionId);
@@ -376,7 +379,7 @@ async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseNam
        FROM workout_sets s
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE ws.client_id = $1 AND ws.organization_id = $2 AND ${matchClause}
+      WHERE ${subjectColumn} = $1 AND ws.organization_id = $2 AND ${matchClause}
         AND s.completed = true AND s.set_type <> 'warmup' AND ws.status <> 'voided' ${excludeClause}`,
     params
   );
@@ -393,7 +396,8 @@ async function computePrFlags(client, { clientId, orgId, exerciseId, exerciseNam
 /** Current status/source of a workout-log session in this studio, or null. */
 async function getSessionState(db, { orgId, sessionId }) {
   const { rows } = await db.query(
-    `SELECT status, source FROM workout_sessions WHERE id = $1 AND organization_id = $2`,
+    `SELECT status, source FROM workout_sessions
+      WHERE id = $1 AND organization_id = $2 AND source <> 'personal'`,
     [sessionId, orgId]
   );
   return rows[0] || null;
@@ -413,7 +417,7 @@ async function getSessionState(db, { orgId, sessionId }) {
 async function ensureSessionWritable(db, { orgId, sessionId }) {
   const { rows } = await db.query(
     `SELECT source, status, submitted_at FROM workout_sessions
-      WHERE id = $1 AND organization_id = $2`,
+      WHERE id = $1 AND organization_id = $2 AND source <> 'personal'`,
     [sessionId, orgId],
   );
   const session = rows[0];
@@ -549,6 +553,7 @@ async function voidSession({ sessionId, orgId, userId, reason }) {
         SET status = 'voided', voided_at = NOW(), voided_by = $3,
             void_reason = $4, updated_at = NOW()
       WHERE id = $1 AND organization_id = $2 AND status = 'completed'
+        AND source <> 'personal'
       RETURNING id, client_id, workout_assignment_id, status, voided_at, void_reason`,
     [sessionId, orgId, userId, reason || null]
   );

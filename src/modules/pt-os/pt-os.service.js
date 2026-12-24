@@ -806,6 +806,7 @@ async function getTrainerWorkload(orgId) {
       SELECT trainer_id, COUNT(*)::INT AS completed
         FROM workout_sessions
        WHERE organization_id = $1
+         AND client_id IS NOT NULL
          AND status = 'completed'
          AND session_date >= DATE_TRUNC('month', CURRENT_DATE)
          AND session_date <  DATE_TRUNC('month', CURRENT_DATE) + INTERVAL '1 month'
@@ -1079,7 +1080,7 @@ async function getOpsSummary(scope = {}) {
           AND status = 'completed'
       )::INT AS last_month_completed_to_date
     FROM workout_sessions
-    WHERE TRUE${orgBare1}
+    WHERE TRUE AND client_id IS NOT NULL${orgBare1}
   `, bareParams);
 
   // Per-trainer totals for the month. The definitions and the reason both

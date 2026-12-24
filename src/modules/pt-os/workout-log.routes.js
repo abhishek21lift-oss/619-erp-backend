@@ -294,7 +294,7 @@ router.get('/workout-log/sessions/:id', auth, wrap(async (req, res) => {
   const sessGuard = ' AND organization_id = $2';
   const sessParams = [id, scope.orgId];
   const [sessionRes, exercisesRes] = await Promise.all([
-    pool.query(`SELECT * FROM workout_sessions WHERE id = $1${sessGuard}`, sessParams),
+    pool.query(`SELECT * FROM workout_sessions WHERE id = $1${sessGuard} AND client_id IS NOT NULL`, sessParams),
     pool.query(
       `SELECT wse.*,
               -- What this exercise can be logged AS: the legacy logger renders
@@ -602,7 +602,7 @@ router.get('/workout-log/sessions/:sessionId/planned-day-options', auth, wrap(as
   const scope = tenantScope(req);
   const guard = ' AND organization_id = $2';
   const { rows: sessionRows } = await pool.query(
-    `SELECT workout_assignment_id FROM workout_sessions WHERE id = $1${guard}`,
+    `SELECT workout_assignment_id FROM workout_sessions WHERE id = $1${guard} AND client_id IS NOT NULL`,
     [req.params.sessionId, scope.orgId]
   );
   const session = sessionRows[0];
@@ -669,7 +669,7 @@ router.patch('/workout-log/sessions/:id', auth, requireTrainer, validate(session
   );
 
   let whereGuard = '';
-  params.push(scope.orgId); whereGuard = ` AND organization_id = $${params.length}`;
+  params.push(scope.orgId); whereGuard = ` AND organization_id = $${params.length} AND client_id IS NOT NULL`;
 
   const applyUpdate = async (tx) => {
     const result = await tx.query(
@@ -803,7 +803,7 @@ router.delete('/workout-log/sessions/:id', auth, requireTrainer, wrap(async (req
   if (await refuseIfLocked(req, res, req.params.id)) return;
   const guard = ' AND organization_id = $2';
   const { rows } = await pool.query(
-    `DELETE FROM workout_sessions WHERE id = $1${guard} RETURNING id, client_id, workout_assignment_id`,
+    `DELETE FROM workout_sessions WHERE id = $1${guard} AND client_id IS NOT NULL RETURNING id, client_id, workout_assignment_id`,
     [req.params.id, scope.orgId]
   );
   if (!rows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
@@ -822,7 +822,7 @@ router.post('/workout-log/sessions/:sessionId/exercises', auth, requireTrainer, 
   if (await refuseIfLocked(req, res, sessionId)) return;
   const guard = ' AND organization_id = $2';
   const { rows: sessionRows } = await pool.query(
-    `SELECT id FROM workout_sessions WHERE id = $1${guard}`,
+    `SELECT id FROM workout_sessions WHERE id = $1${guard} AND client_id IS NOT NULL`,
     [sessionId, scope.orgId]
   );
   if (!sessionRows[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
@@ -848,7 +848,7 @@ router.delete('/workout-log/exercises/:id', auth, requireTrainer, wrap(async (re
     `SELECT ws.id AS session_id
        FROM workout_session_exercises wse
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE wse.id = $1 AND ws.organization_id = $2`,
+      WHERE wse.id = $1 AND ws.organization_id = $2 AND ws.client_id IS NOT NULL`,
     [req.params.id, scope.orgId],
   );
   if (!found[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
@@ -858,6 +858,7 @@ router.delete('/workout-log/exercises/:id', auth, requireTrainer, wrap(async (re
     `DELETE FROM workout_session_exercises wse
            USING workout_sessions ws
           WHERE wse.id = $1 AND ws.id = wse.session_id AND ws.organization_id = $2
+            AND ws.client_id IS NOT NULL
           RETURNING wse.id`,
     [req.params.id, scope.orgId],
   );
@@ -878,7 +879,7 @@ router.post('/workout-log/exercises/:sessionExerciseId/sets', auth, requireTrain
     `SELECT wse.exercise_id, wse.exercise_name, ws.client_id, ws.id AS session_id
        FROM workout_session_exercises wse
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE wse.id = $1${exGuard}`,
+      WHERE wse.id = $1${exGuard} AND ws.client_id IS NOT NULL`,
     [sessionExerciseId, scope.orgId]
   );
   const ex = exRows[0];
@@ -937,7 +938,7 @@ router.patch('/workout-log/sets/:id', auth, requireTrainer, validate(setUpdateSc
        FROM workout_sets s
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE s.id = $1${setGuard}`,
+      WHERE s.id = $1${setGuard} AND ws.client_id IS NOT NULL`,
     [id, scope.orgId]
   );
   const existing = existingRows[0];
@@ -986,7 +987,7 @@ router.delete('/workout-log/sets/:id', auth, requireTrainer, wrap(async (req, re
        FROM workout_sets s
        JOIN workout_session_exercises wse ON wse.id = s.session_exercise_id
        JOIN workout_sessions ws ON ws.id = wse.session_id
-      WHERE s.id = $1 AND ws.organization_id = $2`,
+      WHERE s.id = $1 AND ws.organization_id = $2 AND ws.client_id IS NOT NULL`,
     [req.params.id, scope.orgId],
   );
   if (!found[0]) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
@@ -996,7 +997,7 @@ router.delete('/workout-log/sets/:id', auth, requireTrainer, wrap(async (req, re
     `DELETE FROM workout_sets s
            USING workout_session_exercises wse, workout_sessions ws
           WHERE s.id = $1 AND wse.id = s.session_exercise_id AND ws.id = wse.session_id
-            AND ws.organization_id = $2
+            AND ws.organization_id = $2 AND ws.client_id IS NOT NULL
           RETURNING s.id`,
     [req.params.id, scope.orgId],
   );
