@@ -141,6 +141,18 @@ const EXPORT_SOURCES = [
   ['workout_sessions',
     `SELECT * FROM workout_sessions WHERE organization_id = $1 AND client_id IS NOT NULL
        AND ($2::text IS NULL OR client_id = $2)`],
+  // Owned assessment records: a DSAR must include the canonical rows, not
+  // only the legacy tables the studio once wrote.
+  ['pt_assessments',
+    `SELECT * FROM pt_assessments WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
+  ['pt_goals',
+    `SELECT * FROM pt_goals WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
+  ['pt_client_interviews',
+    `SELECT * FROM pt_client_interviews WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
+  ['pt_lifestyle_assessments',
+    `SELECT * FROM pt_lifestyle_assessments WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
+  ['pt_nutrition_assessments',
+    `SELECT * FROM pt_nutrition_assessments WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
   ['pt_informed_consents',
     `SELECT * FROM pt_informed_consents WHERE organization_id = $1 AND ($2::text IS NULL OR client_id = $2)`],
   ['pt_parq_forms',

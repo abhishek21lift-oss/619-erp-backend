@@ -22,12 +22,15 @@ const logger = require('../../lib/logger');
 const { logActivity } = require('../../lib/activityLog');
 const { today: studioToday, mondayOf, dbDate } = require('../../lib/appTime');
 const { optionalNumber } = require('../../lib/zodNumbers');
-const { rejectMovedFields } = require('../../lib/fieldOwnership');
+const { rejectMovedFieldsMiddleware } = require('../../lib/fieldOwnership');
 const { parseClientPhoto, PhotoInputError } = require('../../lib/clientPhoto');
 
 // Facts these forms used to write that another module owns. The columns stay
 // readable as legacy fallbacks; a supplied value is a 422 naming the owner.
 const MOVED_LIFESTYLE_FIELDS = {
+  occupation_type: { owner: 'Client Interview', endpoint: 'POST /api/pt-os/clients/:id/interviews' },
+  sitting_hours: { owner: 'Client Interview', endpoint: 'POST /api/pt-os/clients/:id/interviews' },
+  meal_regularity: { owner: 'Client Interview', endpoint: 'POST /api/pt-os/clients/:id/interviews' },
   workout_experience_level: { owner: 'Client enrolment', endpoint: 'POST/PATCH /api/pt-os/clients' },
   food_preferences: { owner: 'Nutrition', endpoint: 'POST/PATCH /api/progress/nutrition-assessments' },
   water_intake_liters: { owner: 'Nutrition', endpoint: 'POST/PATCH /api/progress/nutrition-assessments' },
@@ -39,7 +42,7 @@ const MOVED_LIFESTYLE_FIELDS = {
 
 const MOVED_NUTRITION_FIELDS = {
   alcoholic_drinks_per_week: { owner: 'Lifestyle', endpoint: 'POST/PATCH /api/progress/lifestyle-assessments' },
-  meal_timing_consistency: { owner: 'Lifestyle', endpoint: 'POST/PATCH /api/progress/lifestyle-assessments' },
+  meal_timing_consistency: { owner: 'Client Interview', endpoint: 'POST /api/pt-os/clients/:id/interviews' },
   medical_conditions: { owner: 'PAR-Q', endpoint: 'POST/PATCH /api/pt-os/parq/forms' },
 };
 
@@ -47,11 +50,14 @@ const MOVED_MOBILITY_FIELDS = {
   sit_reach_cm: { owner: 'Fitness Testing', endpoint: 'POST/PATCH /api/progress/assessments' },
 };
 
-// The starting baseline is write-once evidence: the create route snapshots it
-// from the latest assessment, and an edit may not rewrite history.
+// The starting baseline and the Interview-derived barriers/motivation reason
+// are write-once evidence: the create route snapshots them, and an edit may
+// not rewrite history.
 const MOVED_GOAL_STARTING_FIELDS = {
   starting_weight: { owner: 'Goal baseline (create only)', endpoint: 'POST /api/progress/goals' },
   starting_body_fat_pct: { owner: 'Goal baseline (create only)', endpoint: 'POST /api/progress/goals' },
+  motivation_reason: { owner: 'Goal snapshot (create only)', endpoint: 'POST /api/progress/goals' },
+  biggest_challenges: { owner: 'Goal snapshot (create only)', endpoint: 'POST /api/progress/goals' },
 };
 
 // The studio trainer only. server.js mounts this router behind requireTrainer
@@ -706,9 +712,13 @@ const goalCreateSchema = {
 };
 
 // PATCH took any body at all: `target_weight: "abc"` reached the database and
-// came back as a 500 carrying the raw error. Same rules as create.
+// came back as a 500 carrying the raw error. Same rules as create, except the
+// create-only snapshots (refused by the moved-field guard).
+const goalUpdateFields = { ...goalFields };
+delete goalUpdateFields.motivation_reason;
+delete goalUpdateFields.biggest_challenges;
 const goalUpdateSchema = {
-  body: z.object({ ...goalFields, is_active: z.boolean().optional() }).partial(),
+  body: z.object({ ...goalUpdateFields, is_active: z.boolean().optional() }).partial(),
 };
 
 // Shared by POST (create) and PATCH (update) so the Smart Goal Analysis
@@ -778,6 +788,20 @@ router.post('/goals', auth, validate(goalCreateSchema), wrap(async (req, res) =>
   const b = req.body;
   if (!await clientInOrg(req, b.client_id)) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
 
+  // Barriers and the free-text motivation reason are snapshotted from the
+  // Interview (completed preferred); the body only fills a missing answer.
+  const { rows: [interview] } = await pool.query(
+    `SELECT training_challenges, motivation FROM pt_client_interviews
+      WHERE client_id = $1 AND organization_id = $2
+        AND (training_challenges IS NOT NULL OR motivation IS NOT NULL)
+      ORDER BY (status = 'completed') DESC, created_at DESC LIMIT 1`,
+    [b.client_id, orgIdOf(req)],
+  );
+  const biggestChallenges = interview?.training_challenges?.length
+    ? interview.training_challenges
+    : (b.biggest_challenges && b.biggest_challenges.length ? b.biggest_challenges : null);
+  const motivationReason = interview?.motivation || b.motivation_reason || null;
+
   // K11 block is stored in routine_blueprint; validate it here so a typo in
   // a measurement cannot reach the JSONB and silently break analysis.
   const cleaned = cleanK11(b.routine_blueprint);
@@ -833,8 +857,8 @@ router.post('/goals', auth, validate(goalCreateSchema), wrap(async (req, res) =>
     [
       b.client_id, b.goal_type, b.goal_other || null, b.goal_description || null,
       b.target_weight ?? null, b.target_body_fat ?? null, b.target_date || null, b.notes || null,
-      b.motivation_reason || null, b.priority_goal || null, b.motivation_level ?? null, b.commitment_level ?? null,
-      b.biggest_challenges && b.biggest_challenges.length ? b.biggest_challenges : null,
+      motivationReason, b.priority_goal || null, b.motivation_level ?? null, b.commitment_level ?? null,
+      biggestChallenges,
       b.lifestyle_readiness ? JSON.stringify(b.lifestyle_readiness) : null, analysis.lifestyleScore,
       startingWeight, startingBodyFat,
       analysis.difficulty, analysis.estimatedWeeks, analysis.recommendedMonths,
@@ -862,11 +886,11 @@ router.post('/goals', auth, validate(goalCreateSchema), wrap(async (req, res) =>
   res.status(201).json({ data: rows[0] });
 }));
 
-router.patch('/goals/:id', auth, validate(goalUpdateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'PATCH /goals/:id', MOVED_GOAL_STARTING_FIELDS)) return;
+router.patch('/goals/:id', auth, rejectMovedFieldsMiddleware('PATCH /goals/:id', MOVED_GOAL_STARTING_FIELDS), validate(goalUpdateSchema), wrap(async (req, res) => {
   const allowed = [
     'goal_type', 'goal_other', 'goal_description', 'target_weight', 'target_body_fat', 'target_date', 'notes', 'is_active',
-    'motivation_reason', 'priority_goal', 'motivation_level', 'commitment_level', 'biggest_challenges',
+    // motivation_reason and biggest_challenges are create-only Interview snapshots.
+    'priority_goal', 'motivation_level', 'commitment_level',
     'lifestyle_readiness',
     'status', 'training_days_per_week', 'preferred_training_days', 'training_split', 'routine_blueprint',
     'milestones', 'review_date', 'short_term_weeks', 'medium_term_weeks',
@@ -1213,10 +1237,16 @@ router.delete('/progress-photos/:id', auth, requireFeature('progress_photos'), w
   res.status(204).end();
 }));
 
-const LIFESTYLE_OCCUPATION_TYPES = [
-  'desk_job', 'active_job', 'physical_labor', 'student', 'homemaker',
-  'driver', 'healthcare', 'police', 'fitness_professional', 'retired', 'other',
-];
+/** Latest Interview occupation (completed beats draft) for the scoring snapshot. */
+async function latestInterviewOccupation(orgId, clientId) {
+  const { rows } = await pool.query(
+    `SELECT occupation_type FROM pt_client_interviews
+      WHERE client_id = $1 AND organization_id = $2 AND occupation_type IS NOT NULL
+      ORDER BY (status = 'completed') DESC, created_at DESC LIMIT 1`,
+    [clientId, orgId],
+  );
+  return rows[0]?.occupation_type || null;
+}
 
 const LIFESTYLE_STRESS_MANAGEMENT_TECHNIQUES = [
   'exercise', 'meditation', 'breathing', 'social_support', 'journaling', 'therapy',
@@ -1242,19 +1272,9 @@ const lifestyleAssessmentCreateSchema = {
       })
       .optional().nullable(),
 
-    water_intake_liters: numIn(0, 10),
-
-    occupation_type: z.enum(LIFESTYLE_OCCUPATION_TYPES).optional().nullable(),
     daily_steps_bracket: z.enum(['<3000', '3000_5000', '5000_8000', '8000_10000', '10000_plus']).optional().nullable(),
 
-    workout_experience_level: z.enum(['beginner', 'intermediate', 'advanced', 'athlete']).optional().nullable(),
     years_of_experience: numIn(0, 80),
-
-    food_preferences: textList(60, 20),
-
-    meal_frequency: intIn(1, 10),
-    breakfast_habit: z.enum(['daily', 'sometimes', 'never']).optional().nullable(),
-    late_night_eating: z.boolean().optional().nullable(),
 
     smoking_status: z.enum(['never', 'occasionally', 'daily', 'former']).optional().nullable(),
     cigarettes_per_day: intIn(0, 100), years_smoking: intIn(0, 80),
@@ -1262,10 +1282,8 @@ const lifestyleAssessmentCreateSchema = {
     drinks_per_week: intIn(0, 100),
 
     screen_time_bracket: z.enum(['<2', '2_4', '4_6', '6_8', '8_plus']).optional().nullable(),
-    sitting_hours: numIn(0, 24),
-    meal_regularity: z.enum(['regular', 'irregular', 'inconsistent']).optional().nullable(),
     travel_frequency: z.enum(['rarely', 'monthly', 'weekly', 'daily']).optional().nullable(),
-    energy_level: intIn(1, 10), motivation_to_exercise: intIn(1, 10),
+    energy_level: intIn(1, 10),
     recovery_quality: z.enum(['poor', 'average', 'good', 'excellent']).optional().nullable(),
 
     coach_notes: coachNotesSchema,
@@ -1382,9 +1400,13 @@ function sameStored(stored, computed) {
 // history would change what a past assessment said. updated_at is left alone —
 // this is the same assessment, freshly scored.
 async function refreshLifestyleAnalysis(req, row) {
-  const analysis = computeLifestyleAnalysis(await withNutritionHabits(row.client_id, lifestyleAnalysisInput(row)));
-  const changed = Object.entries(lifestyleAnalysisColumns(analysis))
-    .filter(([col, val]) => !sameStored(row[col], val));
+  const interviewOccupation = await latestInterviewOccupation(row.organization_id || orgIdOf(req), row.client_id);
+  const occupationType = interviewOccupation ?? row.occupation_type ?? null;
+  const analysis = computeLifestyleAnalysis(await withNutritionHabits(row.client_id, {
+    ...lifestyleAnalysisInput(row), occupation_type: occupationType,
+  }));
+  const next = { ...lifestyleAnalysisColumns(analysis), occupation_type: occupationType };
+  const changed = Object.entries(next).filter(([col, val]) => !sameStored(row[col], val));
   if (!changed.length) return row;
 
   await assessmentsRepo.updateLifestyleScores(req, row.id, Object.fromEntries(changed));
@@ -1412,11 +1434,14 @@ router.get('/lifestyle-assessments', auth, wrap(async (req, res) => {
   return res.json({ data: rows });
 }));
 
-router.post('/lifestyle-assessments', auth, requireTrainer, validate(lifestyleAssessmentCreateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'POST /lifestyle-assessments', MOVED_LIFESTYLE_FIELDS)) return;
+router.post('/lifestyle-assessments', auth, requireTrainer, rejectMovedFieldsMiddleware('POST /lifestyle-assessments', MOVED_LIFESTYLE_FIELDS), validate(lifestyleAssessmentCreateSchema), wrap(async (req, res) => {
   const b = clearHabitCounts(req.body);
   if (!await clientInOrg(req, b.client_id)) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
-  const analysis = computeLifestyleAnalysis(await withNutritionHabits(b.client_id, b));
+  const interviewOccupation = await latestInterviewOccupation(orgIdOf(req), b.client_id);
+  const occupationType = interviewOccupation ?? null;
+  const analysis = computeLifestyleAnalysis(
+    await withNutritionHabits(b.client_id, { ...b, occupation_type: occupationType }),
+  );
 
   const { rows } = await withNumberLock(`lifestyle:${b.client_id}`, (tx) => tx.query(
     `INSERT INTO pt_lifestyle_assessments (
@@ -1428,7 +1453,7 @@ router.post('/lifestyle-assessments', auth, requireTrainer, validate(lifestyleAs
        years_of_experience,
        nutrition_score,
        smoking_status, cigarettes_per_day, years_smoking, alcohol_status, drinks_per_week,
-       screen_time_bracket, sitting_hours, meal_regularity, travel_frequency, energy_level, recovery_quality, recovery_score,
+       screen_time_bracket, travel_frequency, energy_level, recovery_quality, recovery_score,
        sedentary_risk, recovery_risk, habit_risk_score, risk_factors, lifestyle_score, lifestyle_readiness,
        coach_notes, created_by, organization_id,
        mental_health_perception, stress_management_techniques
@@ -1441,20 +1466,20 @@ router.post('/lifestyle-assessments', auth, requireTrainer, validate(lifestyleAs
        $17,
        $18,
        $19,$20,$21,$22,$23,
-       $24,$25,$26,$27,$28,$29,$30,
-       $31,$32,$33,$34,$35,$36,
-       $37::jsonb,$38,$39,$40,$41
+       $24,$25,$26,$27,$28,
+       $29,$30,$31,$32,$33,$34,
+       $35::jsonb,$36,$37,$38,$39
      ) RETURNING *`,
     [
       b.client_id, b.assessment_date || studioToday(),
       b.sleep_duration_hours ?? null, b.bed_time || null, b.wake_time || null, b.sleep_quality ?? null, analysis.sleepCategory, analysis.sleepScore,
       b.stress_level ?? null, analysis.stressScore,
       analysis.hydrationCategory, analysis.hydrationScore,
-      b.occupation_type || null, b.daily_steps_bracket || null, analysis.activityLevel, analysis.activityScore,
+      occupationType, b.daily_steps_bracket || null, analysis.activityLevel, analysis.activityScore,
       b.years_of_experience ?? null,
       analysis.nutritionScore,
       b.smoking_status || null, b.cigarettes_per_day ?? null, b.years_smoking ?? null, b.alcohol_status || null, b.drinks_per_week ?? null,
-      b.screen_time_bracket || null, b.sitting_hours ?? null, b.meal_regularity || null,
+      b.screen_time_bracket || null,
       b.travel_frequency || null, b.energy_level ?? null, b.recovery_quality || null, analysis.recoveryScore,
       analysis.sedentaryRisk, analysis.recoveryRisk, analysis.habitRiskScore, analysis.riskFactors.length ? analysis.riskFactors : null, analysis.lifestyleScore, analysis.lifestyleReadiness,
       b.coach_notes ? JSON.stringify(b.coach_notes) : null, req.user.id, orgIdOf(req),
@@ -1464,14 +1489,13 @@ router.post('/lifestyle-assessments', auth, requireTrainer, validate(lifestyleAs
   res.status(201).json({ data: rows[0] });
 }));
 
-router.patch('/lifestyle-assessments/:id', auth, validate(lifestyleAssessmentUpdateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'PATCH /lifestyle-assessments/:id', MOVED_LIFESTYLE_FIELDS)) return;
+router.patch('/lifestyle-assessments/:id', auth, rejectMovedFieldsMiddleware('PATCH /lifestyle-assessments/:id', MOVED_LIFESTYLE_FIELDS), validate(lifestyleAssessmentUpdateSchema), wrap(async (req, res) => {
   const allowed = [
     'assessment_date', 'sleep_duration_hours', 'bed_time', 'wake_time', 'sleep_quality', 'stress_level',
     'mental_health_perception', 'stress_management_techniques',
-    'occupation_type', 'daily_steps_bracket', 'years_of_experience',
+    'daily_steps_bracket', 'years_of_experience',
     'smoking_status', 'cigarettes_per_day', 'years_smoking', 'alcohol_status', 'drinks_per_week',
-    'screen_time_bracket', 'sitting_hours', 'meal_regularity', 'travel_frequency', 'energy_level', 'recovery_quality', 'coach_notes',
+    'screen_time_bracket', 'travel_frequency', 'energy_level', 'recovery_quality', 'coach_notes',
   ];
 
   // Scoped read before the write. Unscoped, this loaded — and the UPDATE below
@@ -1492,10 +1516,17 @@ router.patch('/lifestyle-assessments/:id', auth, validate(lifestyleAssessmentUpd
       params.push(val); sets.push(`${key} = $${params.length}`);
     }
   }
+  const interviewOccupation = await latestInterviewOccupation(orgIdOf(req), existing.client_id);
+  const occupationType = interviewOccupation ?? existing.occupation_type ?? null;
+  if (interviewOccupation != null || sets.length > 0) {
+    params.push(occupationType); sets.push(`occupation_type = $${params.length}`);
+  }
   if (sets.length === 0) return res.status(400).json({ error: { code: 'NO_FIELDS' } });
 
   const merged = { ...existing, ...body };
-  const analysis = computeLifestyleAnalysis(await withNutritionHabits(existing.client_id, lifestyleAnalysisInput(merged)));
+  const analysis = computeLifestyleAnalysis(
+    await withNutritionHabits(existing.client_id, { ...lifestyleAnalysisInput(merged), occupation_type: occupationType }),
+  );
 
   for (const [col, val] of Object.entries(lifestyleAnalysisColumns(analysis))) {
     params.push(val); sets.push(`${col} = $${params.length}`);
@@ -1564,20 +1595,17 @@ const nutritionAssessmentCreateSchema = {
     dinner_regularity: z.enum(['daily', 'sometimes', 'never']).optional().nullable(),
     snacks_per_day: intIn(0, 15),
     late_night_eating: z.boolean().optional().nullable(),
-    meal_timing_consistency: z.enum(['consistent', 'somewhat_consistent', 'inconsistent']).optional().nullable(),
     eating_out_frequency: z.enum(['rarely', 'weekly', 'frequently', 'daily']).optional().nullable(),
     weekend_eating_habits: z.enum(['similar_to_weekday', 'somewhat_different', 'very_different_indulgent']).optional().nullable(),
     eating_behaviours: textList(100, 30),
 
     water_intake_liters: numIn(0, 10),
     tea_cups_per_day: intIn(0, 30), coffee_cups_per_day: intIn(0, 30), soft_drinks_per_day: intIn(0, 30), juices_per_day: intIn(0, 30),
-    alcoholic_drinks_per_week: intIn(0, 100),
     cravings: textList(100, 30),
     craving_frequency: z.enum(['rare', 'sometimes', 'daily']).optional().nullable(),
 
     meal_preparer: z.enum(['self', 'family', 'cook', 'restaurant', 'food_delivery', 'mess', 'hostel', 'office_cafeteria']).optional().nullable(),
     nutrition_budget: z.enum(['low', 'medium', 'high', 'premium']).optional().nullable(),
-    medical_conditions: textList(100, 30),
     medical_notes: text(2000),
 
     coach_notes: coachNotesSchema,
@@ -1706,8 +1734,7 @@ router.get('/nutrition-assessments', auth, wrap(async (req, res) => {
   return res.json({ data: rows });
 }));
 
-router.post('/nutrition-assessments', auth, requireTrainer, validate(nutritionAssessmentCreateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'POST /nutrition-assessments', MOVED_NUTRITION_FIELDS)) return;
+router.post('/nutrition-assessments', auth, requireTrainer, rejectMovedFieldsMiddleware('POST /nutrition-assessments', MOVED_NUTRITION_FIELDS), validate(nutritionAssessmentCreateSchema), wrap(async (req, res) => {
   const b = req.body;
   if (!await clientInOrg(req, b.client_id)) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
   const analysis = await computeNutritionAnalysis(b.client_id, b);
@@ -1771,8 +1798,7 @@ router.post('/nutrition-assessments', auth, requireTrainer, validate(nutritionAs
   res.status(201).json({ data: rows[0] });
 }));
 
-router.patch('/nutrition-assessments/:id', auth, validate(nutritionAssessmentUpdateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'PATCH /nutrition-assessments/:id', MOVED_NUTRITION_FIELDS)) return;
+router.patch('/nutrition-assessments/:id', auth, rejectMovedFieldsMiddleware('PATCH /nutrition-assessments/:id', MOVED_NUTRITION_FIELDS), validate(nutritionAssessmentUpdateSchema), wrap(async (req, res) => {
   const allowed = [
     'assessment_date',
     'diet_preferences',
@@ -1898,8 +1924,7 @@ router.get('/mobility-performance-assessments', auth, wrap(async (req, res) => {
   res.json({ data: rows.map(withMobilityReferrals) });
 }));
 
-router.post('/mobility-performance-assessments', auth, requireTrainer, validate(mobilityPerformanceAssessmentCreateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'POST /mobility-performance-assessments', MOVED_MOBILITY_FIELDS)) return;
+router.post('/mobility-performance-assessments', auth, requireTrainer, rejectMovedFieldsMiddleware('POST /mobility-performance-assessments', MOVED_MOBILITY_FIELDS), validate(mobilityPerformanceAssessmentCreateSchema), wrap(async (req, res) => {
   const b = req.body;
   if (!await clientInOrg(req, b.client_id)) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
   const analysis = computeMobilityAnalysis(b);
@@ -1926,8 +1951,7 @@ router.post('/mobility-performance-assessments', auth, requireTrainer, validate(
   res.status(201).json({ data: withMobilityReferrals(rows[0]) });
 }));
 
-router.patch('/mobility-performance-assessments/:id', auth, validate(mobilityPerformanceAssessmentUpdateSchema), wrap(async (req, res) => {
-  if (rejectMovedFields(req, res, 'PATCH /mobility-performance-assessments/:id', MOVED_MOBILITY_FIELDS)) return;
+router.patch('/mobility-performance-assessments/:id', auth, rejectMovedFieldsMiddleware('PATCH /mobility-performance-assessments/:id', MOVED_MOBILITY_FIELDS), validate(mobilityPerformanceAssessmentUpdateSchema), wrap(async (req, res) => {
   const allowed = [
     'assessment_date', 'body_regions', 'mobility_tests',
     'grip_strength_kg', 'vertical_jump_cm', 'sit_reach_cm', 'balance_test_seconds', 'reaction_time_ms', 'performance_notes',
@@ -2041,8 +2065,6 @@ const postureAssessmentCreateSchema = {
       client_recommendations: text(3000),
     }).optional().nullable(),
     resolved_findings: textList(80, 40),
-
-    coach_notes: coachNotesSchema,
   }),
 };
 
@@ -2128,14 +2150,14 @@ router.post('/posture-assessments', auth, requireTrainer, validate(postureAssess
        front_photo_url, side_photo_url, back_photo_url,
        muscle_imbalances, corrective_plan, assessment_summary, resolved_findings,
        posture_risk_score, posture_risk_level,
-       coach_notes, created_by, organization_id
+       created_by, organization_id
      ) VALUES (
        $1,(SELECT COALESCE(MAX(assessment_number), 0) + 1 FROM pt_posture_assessments WHERE client_id = $1),COALESCE($2, CURRENT_DATE),$3,$4,$5,
        $6,$7,$8,$9,$10::jsonb,
        $11,$12,$13,
        $14::jsonb,$15::jsonb,$16::jsonb,$17,
        $18,$19,
-       $20::jsonb,$21,$22
+       $20,$21
      ) RETURNING *`,
     [
       b.client_id, b.assessment_date || studioToday(), b.assessment_type || null, status,
@@ -2150,7 +2172,7 @@ router.post('/posture-assessments', auth, requireTrainer, validate(postureAssess
       postureJson(b.assessment_summary) ?? null,
       b.resolved_findings && b.resolved_findings.length ? b.resolved_findings : null,
       analysis.postureRiskScore, analysis.postureRiskLevel,
-      postureJson(b.coach_notes) ?? null, req.user.id, orgIdOf(req),
+      req.user.id, orgIdOf(req),
     ]
   ));
   res.status(201).json({ data: withPostureReferrals(rows[0]) });
@@ -2160,9 +2182,9 @@ router.patch('/posture-assessments/:id', auth, validate(postureAssessmentUpdateS
   const allowed = [
     'assessment_date', 'assessment_type', 'front_issues', 'side_issues', 'back_issues',
     'other_issue_notes', 'view_notes', 'front_photo_url', 'side_photo_url', 'back_photo_url',
-    'muscle_imbalances', 'corrective_plan', 'assessment_summary', 'resolved_findings', 'coach_notes',
+    'muscle_imbalances', 'corrective_plan', 'assessment_summary', 'resolved_findings',
   ];
-  const jsonColumns = new Set(['view_notes', 'muscle_imbalances', 'corrective_plan', 'assessment_summary', 'coach_notes']);
+  const jsonColumns = new Set(['view_notes', 'muscle_imbalances', 'corrective_plan', 'assessment_summary']);
   const photoColumns = new Set(['front_photo_url', 'side_photo_url', 'back_photo_url']);
 
   const scope = tenantScope(req);

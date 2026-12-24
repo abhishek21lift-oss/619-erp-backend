@@ -13,7 +13,7 @@ const { resolveTrainerId, trainerForOrg } = require('../../lib/studioTrainer');
 const { today: studioToday } = require('../../lib/appTime');
 const { hasPtTermSql, priorTermsPaidJoin, currentTermBalanceSql } = require('../../lib/ptTerm');
 const subscription = require('../../lib/subscription');
-const { rejectMovedFields } = require('../../lib/fieldOwnership');
+const { rejectMovedFields, rejectMovedFieldsMiddleware } = require('../../lib/fieldOwnership');
 const { buildBrief } = require('./training-brief');
 const { sweepRoster } = require('./client-context');
 const { loadClientSources } = require('./authoritative-client');
@@ -60,9 +60,9 @@ const CLIENT_SOURCES = [
 
 // Facts this endpoint used to write that belong to another module: Fitness
 // Testing owns the live body (pt_clients.weight/height are only its cache),
-// Goal owns the goal, PAR-Q owns medical conditions and injuries, Lifestyle
-// owns occupation. The columns remain readable as legacy fallbacks; writing
-// them here is a 422 naming the module that does own them.
+// Goal owns the goal, PAR-Q owns medical conditions and injuries, Client
+// Interview owns occupation. The columns remain readable as legacy fallbacks;
+// writing them here is a 422 naming the module that does own them.
 const MOVED_CLIENT_FIELDS = {
   goal: { owner: 'Goal', endpoint: 'POST/PATCH /api/progress/goals' },
   height: { owner: 'Fitness Testing', endpoint: 'POST/PATCH /api/progress/assessments' },
@@ -70,7 +70,7 @@ const MOVED_CLIENT_FIELDS = {
   body_fat: { owner: 'Fitness Testing', endpoint: 'POST/PATCH /api/progress/assessments' },
   health_conditions: { owner: 'PAR-Q', endpoint: 'POST/PATCH /api/pt-os/parq/forms' },
   injuries: { owner: 'PAR-Q', endpoint: 'POST/PATCH /api/pt-os/parq/forms' },
-  occupation: { owner: 'Lifestyle', endpoint: 'POST/PATCH /api/progress/lifestyle-assessments' },
+  occupation: { owner: 'Client Interview', endpoint: 'POST /api/pt-os/clients/:id/interviews' },
 };
 
 const ptClientCreateSchema = {
@@ -82,16 +82,6 @@ const ptClientCreateSchema = {
     gender: z.string().max(20).optional().nullable(),
     trainer_id: z.string().uuid().optional().nullable(),
     trainer_name: z.string().max(255).optional().nullable(),
-    goal: z.string().max(100).optional().nullable(),
-    // optionalNumber, not z.coerce.number(): the latter turns '' into 0, and a
-    // height of 0 cm or a weight of 0 kg is handed straight to the scoring
-    // libraries, which compute a BMI from it and store the result as a reading.
-    // Blank must stay blank.
-    height: optionalNumber({ label: 'height', min: 50, max: 250 }),
-    weight: optionalNumber({ label: 'weight', min: 20, max: 350 }),
-    body_fat: optionalNumber({ label: 'body_fat', min: 3, max: 70 }),
-    health_conditions: z.string().max(500).optional().nullable(),
-    injuries: z.string().max(500).optional().nullable(),
     sessions_per_week: optionalNumber({ label: 'sessions_per_week', min: 1, max: 7, int: true }),
     notes: z.string().max(2000).optional().nullable(),
     monthly_pt_amount: optionalNumber({ label: 'monthly_pt_amount', min: 0, max: 10_000_000 }),
@@ -106,7 +96,6 @@ const ptClientCreateSchema = {
     base_price: optionalNumber({ label: 'base_price', min: 0, max: 10_000_000 }),
     selling_price: optionalNumber({ label: 'selling_price', min: 0, max: 10_000_000 }),
     whatsapp: z.string().regex(/^[6-9]\d{9}$/, 'Invalid Indian mobile number').optional().nullable(),
-    occupation: z.string().max(100).optional().nullable(),
     emergency_contact: z.string().max(255).optional().nullable(),
     emergency_phone: z.string().regex(/^[6-9]\d{9}$/, 'Invalid Indian mobile number').optional().nullable(),
     emergency_contact_relationship: z.string().max(100).optional().nullable(),
@@ -513,8 +502,7 @@ router.get('/clients/:id', auth, wrap(async (req, res) => {
 }));
 
 // ─── Create / enroll client in PT ───────────────────────────
-router.post('/clients', auth, requireTrainer, validate(ptClientCreateSchema), wrap(async (req, res) => {
-      if (rejectMovedFields(req, res, 'POST /clients', MOVED_CLIENT_FIELDS)) return;
+router.post('/clients', auth, requireTrainer, rejectMovedFieldsMiddleware('POST /clients', MOVED_CLIENT_FIELDS), validate(ptClientCreateSchema), wrap(async (req, res) => {
       try {
         const {
           client_id, name, gender, mobile, email, dob,
@@ -2619,7 +2607,7 @@ router.get('/clients/:id/training-brief', auth, wrap(async (req, res) => {
   // The shared loader owns the tenant gate and the canonical "latest"
   // ordering, so this route and the coach AI read the same rows.
   const sources = await loadClientSources(clientId, tenantScope(req).orgId, {
-    clinical: true, training: true, sessionDays: 28,
+    clinical: true, training: true, interview: true, sessionDays: 28,
   });
   if (!sources) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
 
@@ -2631,6 +2619,7 @@ router.get('/clients/:id/training-brief', auth, wrap(async (req, res) => {
       posture: sources.posture,
       mobility: sources.mobility,
       lifestyle: sources.lifestyle,
+      interview: sources.interview,
       goal: sources.goal,
       assignment: sources.assignment,
       recentSessions: sources.sessions,
@@ -2757,7 +2746,7 @@ router.post('/clients/:id/coach', auth, aiLimiter, requireAiQuota(), wrap(async 
   // Same canonical rows as the training brief and the snapshot, so the coach
   // never argues with the card above it.
   const sources = await loadClientSources(clientId, tenantScope(req).orgId, {
-    client, clinical: true, snapshot: true,
+    client, clinical: true, snapshot: true, interview: true,
   });
   if (!sources) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
 
@@ -2773,6 +2762,7 @@ router.post('/clients/:id/coach', auth, aiLimiter, requireAiQuota(), wrap(async 
   const brief = buildBrief({
     client, parq: sources.parq, assessment: sources.latestAssessment,
     posture: sources.posture, mobility: sources.mobility, lifestyle: sources.lifestyle,
+    interview: sources.interview,
     goal: sources.goal, assignment: null, recentSessions: [],
   });
 
