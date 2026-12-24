@@ -110,7 +110,7 @@ describeIf('assessment audit, against a real database', () => {
     test('a bad edit is a 400, not a 500 with the database error', async () => {
       const c = await request().post('/api/progress/lifestyle-assessments').send({ client_id: CID, stress_level: 4 });
       const a = await request().patch(`/api/progress/lifestyle-assessments/${c.body.data.id}`).send({ sleep_quality: 'abc' });
-      const b = await request().patch(`/api/progress/lifestyle-assessments/${c.body.data.id}`).send({ occupation_type: 'astronaut' });
+      const b = await request().patch(`/api/progress/lifestyle-assessments/${c.body.data.id}`).send({ recovery_quality: 'astronaut' });
       expect([a.status, b.status]).toEqual([400, 400]);
       expect(JSON.stringify(b.body)).not.toMatch(/constraint/);
     });

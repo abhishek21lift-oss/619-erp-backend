@@ -28,6 +28,11 @@ const db = {
   pt_mobility_performance_assessments: [],
   pt_posture_assessments: [],
   workout_sessions: [],
+  pt_assessments: [],
+  pt_goals: [],
+  pt_client_interviews: [],
+  pt_lifestyle_assessments: [],
+  pt_nutrition_assessments: [],
   workout_session_exercises: [],
   workout_sets: [],
   pt_informed_consents: [],
@@ -324,7 +329,7 @@ function mockQuery(sql, params = []) {
   }
 
   // Export sources.
-  const m = q.match(/FROM (pt_clients|membership_payments|invoices|pt_sessions|attendance_logs|pt_os_measurements|pt_mobility_performance_assessments|pt_posture_assessments|workout_sessions|pt_informed_consents|pt_parq_forms|pt_consent_records|pt_parq_documents|pt_medical_clearances|pt_family_medical_history|progress_photos|ai_conversations|ai_messages)\b/);
+  const m = q.match(/FROM (pt_clients|membership_payments|invoices|pt_sessions|attendance_logs|pt_os_measurements|pt_mobility_performance_assessments|pt_posture_assessments|workout_sessions|pt_assessments|pt_goals|pt_client_interviews|pt_lifestyle_assessments|pt_nutrition_assessments|pt_informed_consents|pt_parq_forms|pt_consent_records|pt_parq_documents|pt_medical_clearances|pt_family_medical_history|progress_photos|ai_conversations|ai_messages)\b/);
   if (m && /^SELECT/.test(q)) {
     if (m[1] === 'pt_family_medical_history') {
       const rows = db.pt_family_medical_history.filter((r) => {
@@ -378,7 +383,9 @@ beforeEach(() => {
   db.clients.clear(); db.users.clear(); db.requests.clear(); db.holds.clear();
   for (const k of ['membership_payments', 'invoices', 'pt_sessions', 'attendance_logs',
     'pt_os_measurements', 'pt_mobility_performance_assessments', 'pt_posture_assessments',
-    'workout_sessions', 'workout_session_exercises', 'workout_sets',
+    'workout_sessions', 'pt_assessments', 'pt_goals', 'pt_client_interviews',
+    'pt_lifestyle_assessments', 'pt_nutrition_assessments',
+    'workout_session_exercises', 'workout_sets',
     'pt_informed_consents', 'pt_parq_forms', 'pt_consent_records', 'pt_parq_documents',
     'pt_medical_clearances', 'pt_family_medical_history',
     'progress_photos', 'ai_messages', 'activity']) db[k] = [];

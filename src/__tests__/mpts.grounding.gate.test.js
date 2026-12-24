@@ -49,7 +49,7 @@ app.use('/api/ai', require('../routes/ai'));
 const CLIENT = {
   id: 'client-1', name: 'Priya Sharma', gender: 'female', dob: '1992-05-10',
   weight: 65, height: 160, goal: 'weight_loss', injuries: null,
-  workout_experience_level: 'beginner', frequency: '4',
+  workout_experience_level: 'beginner', frequency: '4', sessions_per_week: 4,
   health_conditions: 'None', previous_trainer_experience: false,
 };
 const ASSESSMENT = { weight: 71.3, body_fat_pct: 24, bmi: 27.8, created_at: '2026-07-01T00:00:00Z' };

@@ -268,7 +268,7 @@ function textFrom(value) {
  * Defaults to now, so no caller changes.
  */
 function buildBrief({
-  client, parq, assessment, posture, mobility, lifestyle, goal, assignment, recentSessions = [],
+  client, parq, assessment, posture, mobility, lifestyle, interview, goal, assignment, recentSessions = [],
   today = new Date(),
 }) {
   const sections = {};
@@ -410,7 +410,7 @@ function buildBrief({
     mental_health_perception: num(lifestyle.mental_health_perception),
     stress_management_techniques: Array.isArray(lifestyle.stress_management_techniques)
       ? [...new Set(lifestyle.stress_management_techniques.filter((v) => typeof v === 'string'))] : [],
-    occupation_type: lifestyle.occupation_type ?? null,
+    occupation_type: interview?.occupation_type ?? lifestyle.occupation_type ?? null,
     activity_level: lifestyle.activity_level ?? null,
     daily_steps: lifestyle.daily_steps_bracket ?? null,
     energy_level: lifestyle.energy_level ?? null,

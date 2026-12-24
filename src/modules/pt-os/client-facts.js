@@ -398,20 +398,13 @@ function resolveClientFacts(ctx, stated = {}) {
       ['pt_lifestyle_assessments.workout_experience_level', lifestyle?.workout_experience_level, when(lifestyle, 'assessment_date', 'created_at')],
     ], text),
 
-    // sessions_per_week is the typed column the enrolment form writes and the
-    // rest of the product already reads. The Goal wizard's designed frequency
-    // is next: that is the trainer's own programme shape, written after the
-    // enrolment form and read by nothing until now. The Client Interview's
-    // answer follows — a direct, structured "days a week I can really train"
-    // the client gave during onboarding. Counting the preferred weekdays and
-    // the free-text frequency follow, both being weaker derivations of the
-    // same question. A disagreement is reported rather than silently dropped.
+    // Training availability: the Interview's direct "days a week I can really
+    // train" first, then the enrolment form's typed frequency. Goal
+    // training_days_per_week is the programmed schedule, not availability, and
+    // preferred weekdays/free-text frequency are weaker derivations.
     training_days: fromSources([
-      ['pt_clients.sessions_per_week', client.sessions_per_week, when(client, 'updated_at')],
-      ['pt_goals.training_days_per_week', goals[0]?.training_days_per_week, when(goals[0], 'updated_at', 'created_at')],
       ['pt_client_interviews.lifestyle_training_days', interview?.lifestyle_training_days, when(interview, 'completed_at', 'updated_at', 'created_at')],
-      ['pt_clients.preferred_training_days', countDays(client.preferred_training_days), when(client, 'updated_at')],
-      ['pt_clients.frequency', /^[1-7]$/.test(String(client.frequency ?? '')) ? client.frequency : null, when(client, 'updated_at')],
+      ['pt_clients.sessions_per_week', client.sessions_per_week, when(client, 'updated_at')],
     ], (v) => {
       const n = num(v);
       return n !== null && n >= 1 && n <= 7 ? n : null;
@@ -618,6 +611,24 @@ const CHALLENGE_LABEL = Object.freeze({
   cost: 'cost',
   other: 'other',
 });
+const OCCUPATION_LABEL = Object.freeze({
+  desk_job: 'Desk job',
+  active_job: 'Active job',
+  physical_labor: 'Physical labor',
+  student: 'Student',
+  homemaker: 'Homemaker',
+  driver: 'Driver',
+  healthcare: 'Healthcare',
+  police: 'Police',
+  fitness_professional: 'Fitness professional',
+  retired: 'Retired',
+  other: 'Other',
+});
+const SPORTS_LABEL = Object.freeze({
+  never: 'Never',
+  previously: 'Previously',
+  currently: 'Currently',
+});
 
 function describeInterview(interview, lifestyle = null) {
   const i = interview || {};
@@ -630,6 +641,8 @@ function describeInterview(interview, lifestyle = null) {
 
   add('Previous training experience', i.previous_workout_experience, 40);
   add("Training history (the client's account)", i.training_history);
+  add('Sport participation', SPORTS_LABEL[i.sports_participation] || i.sports_participation, 40);
+  add('Occupation', OCCUPATION_LABEL[i.occupation_type] || i.occupation_type, 60);
   add('Work details', i.job_details);
   add('Other occupation details', i.occupation_other_details, 500);
   if (Array.isArray(i.training_challenges) && i.training_challenges.length) {
@@ -641,11 +654,13 @@ function describeInterview(interview, lifestyle = null) {
     clientLines.push(`- Days a week they can train: ${i.lifestyle_training_days}`);
   }
   add('Availability notes', i.availability, 1000);
-  // Lifestyle owns these two; the Interview columns are legacy fallbacks for
-  // records written before the move.
-  add('Sitting hours a day', l.sitting_hours ?? i.lifestyle_sitting_hours, 10);
-  add('Meal regularity', l.meal_regularity ?? i.lifestyle_meal_regularity, 20);
+  // The Interview owns both; the Lifestyle columns are legacy fallbacks.
+  add('Sitting hours a day', i.lifestyle_sitting_hours ?? l.sitting_hours, 10);
+  add('Meal regularity', i.lifestyle_meal_regularity ?? l.meal_regularity, 20);
   add('Motivation', i.motivation);
+  if (i.programme_readiness !== null && i.programme_readiness !== undefined) {
+    clientLines.push(`- Programme readiness (1–10): ${i.programme_readiness}`);
+  }
   add('Preferences', i.preferences, 1000);
   add("In the client's words", i.important_client_statements);
 

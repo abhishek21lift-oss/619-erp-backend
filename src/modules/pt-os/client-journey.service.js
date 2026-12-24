@@ -22,10 +22,11 @@ const { hasPtTermSql } = require('../../lib/ptTerm');
 const INTERVIEW_FIELDS = Object.freeze([
   'training_history', 'pain_and_injuries', 'lifestyle', 'motivation',
   'availability', 'preferences', 'notes',
-  // The Interview owns training days only. Sitting hours, meal regularity,
-  // sleep, smoking, alcohol, occupation and screen time belong to the Lifestyle
-  // assessment and are no longer writable here.
-  'lifestyle_training_days',
+  // The Interview owns the quick screen (sitting hours, meal regularity,
+  // training days) and occupation. Sleep, smoking, alcohol and screen time
+  // belong to the Lifestyle assessment and are no longer writable here.
+  'lifestyle_sitting_hours', 'lifestyle_meal_regularity', 'lifestyle_training_days',
+  'occupation_type', 'sports_participation', 'programme_readiness',
   // Migration 254 — the redesigned interview's own fields.
   'job_details', 'occupation_other_details', 'previous_workout_experience',
   'training_challenges', 'challenge_other', 'important_client_statements',
@@ -36,17 +37,29 @@ const INTERVIEW_FIELDS = Object.freeze([
 const LEGACY_INTERVIEW_FIELDS = Object.freeze([
   'lifestyle_occupation', 'lifestyle_screen_time', 'lifestyle_sleep_hours',
   'lifestyle_smoking', 'lifestyle_alcohol',
-  'lifestyle_sitting_hours', 'lifestyle_meal_regularity',
 ]);
 const INTERVIEW_READ_FIELDS = Object.freeze([...INTERVIEW_FIELDS, ...LEGACY_INTERVIEW_FIELDS]);
+// The trainer summary is the trainer's note, not a client answer, so it cannot
+// be the only thing on an interview marked completed.
+const INTERVIEW_ANSWER_FIELDS = Object.freeze(INTERVIEW_READ_FIELDS.filter((key) => key !== 'notes'));
 const FIELD_MAX = Object.freeze({ availability: 1000, preferences: 1000, occupation_other_details: 500, challenge_other: 500 });
 
 // Structured answers are enums or bounded numbers, and the database's CHECK
 // constraints reject a bad one — but as a 23514, which surfaced as a 500. The
 // values are checked here first, so a bad answer is a 400 with a field name.
+const OCCUPATION_TYPES = Object.freeze([
+  'desk_job', 'active_job', 'physical_labor', 'student', 'homemaker',
+  'driver', 'healthcare', 'police', 'fitness_professional', 'retired', 'other',
+]);
+const SPORTS_PARTICIPATION = Object.freeze(['never', 'previously', 'currently']);
 const STRUCTURED = Object.freeze({
+  lifestyle_sitting_hours: { min: 0, max: 24 },
+  lifestyle_meal_regularity: { oneOf: ['regular', 'irregular', 'inconsistent'] },
   lifestyle_training_days: { min: 0, max: 7, integer: true },
   previous_workout_experience: { oneOf: ['never', 'beginner', 'intermediate', 'advanced'] },
+  occupation_type: { oneOf: OCCUPATION_TYPES },
+  sports_participation: { oneOf: SPORTS_PARTICIPATION },
+  programme_readiness: { min: 1, max: 10, integer: true },
 });
 
 // Multi-select answers: a list of canonical keys, not free text. The database
@@ -120,15 +133,15 @@ function statusOf(body) {
   return body.status;
 }
 
-/** A completed interview has to say something — any field, text, number, or a chosen challenge, counts. */
+/** A completed interview has to say something a client said — the trainer's summary alone does not count. */
 function hasAnswer(value) {
   if (Array.isArray(value)) return value.length > 0;
   return value != null && String(value).trim() !== '';
 }
 
 function assertCompletable(row) {
-  if (!INTERVIEW_READ_FIELDS.some((key) => hasAnswer(row[key]))) {
-    throw new InterviewInputError('Write down at least one answer before completing the interview.');
+  if (!INTERVIEW_ANSWER_FIELDS.some((key) => hasAnswer(row[key]))) {
+    throw new InterviewInputError('Write down at least one client answer before completing the interview.');
   }
 }
 

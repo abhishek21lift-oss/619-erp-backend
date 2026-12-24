@@ -142,11 +142,11 @@ describe('precedence', () => {
   });
 });
 
-describe('training frequency reads the column the rest of the product writes', () => {
-  // The old resolver looked only at `frequency`, a free-text column that is
-  // rarely filled, and then took the browser's number — so a client enrolled
-  // at three days a week was programmed for four.
-  test('sessions_per_week wins', () => {
+describe('training availability is Interview-first, then enrolment', () => {
+  // The Client Interview asks how many days a week the client can really
+  // train. That is availability; the Goal wizard's programmed frequency and
+  // preferred weekdays are not availability sources.
+  test('sessions_per_week is the fallback when the interview holds no count', () => {
     const { facts } = resolveClientFacts(bare({
       sessions_per_week: 3, preferred_training_days: 'Mon, Tue, Wed, Thu, Fri', frequency: '6',
     }));
@@ -154,17 +154,12 @@ describe('training frequency reads the column the rest of the product writes', (
     expect(facts.training_days.source).toBe('pt_clients.sessions_per_week');
   });
 
-  test('the named training days are counted when no count is stored', () => {
-    const { facts } = resolveClientFacts(bare({ preferred_training_days: 'Mon, Wed, Fri' }));
-    expect(facts.training_days.value).toBe(3);
-    expect(facts.training_days.source).toBe('pt_clients.preferred_training_days');
+  test('preferred weekdays and free-text frequency are not availability sources', () => {
+    const { facts } = resolveClientFacts(bare({ preferred_training_days: 'Mon, Wed, Fri', frequency: '5' }));
+    expect(facts.training_days.origin).toBe('missing');
   });
 
-  test('the interview answer is used when the client record holds no count', () => {
-    // The Client Interview asks how many days a week the client can really
-    // train. The AI loader read that row into the context and this resolver
-    // never looked at it, so the one answer the client had given was reported
-    // as missing — and training_days blocks generation.
+  test('the interview answer fills a missing count', () => {
     const ctx = bare();
     ctx.interview = { lifestyle_training_days: 3 };
     const { facts } = resolveClientFacts(ctx);
@@ -175,43 +170,30 @@ describe('training frequency reads the column the rest of the product writes', (
     });
   });
 
-  test('a stored count still wins, and the interview answer is shown as a disagreement', () => {
+  test('the interview answer wins over enrolment and the stored count is reported', () => {
     const ctx = bare({ sessions_per_week: 4 });
     ctx.interview = { lifestyle_training_days: 2 };
     const { facts } = resolveClientFacts(ctx);
-    expect(facts.training_days.value).toBe(4);
-    expect(facts.training_days.source).toBe('pt_clients.sessions_per_week');
+    expect(facts.training_days.value).toBe(2);
+    expect(facts.training_days.source).toBe('pt_client_interviews.lifestyle_training_days');
     expect(facts.training_days.conflicts).toEqual([
-      { source: 'pt_client_interviews.lifestyle_training_days', value: 2 },
+      { source: 'pt_clients.sessions_per_week', value: 4 },
     ]);
   });
 
-  test('the goal assessment fills in when enrolment recorded no count', () => {
-    // pt_goals.training_days_per_week was written by the Goal wizard and read
-    // by nothing. The trainer designed the week there; generation should not
-    // call the client's frequency missing while that answer sits on file.
+  test('goal programmed days are not an availability source', () => {
     const ctx = bare();
     ctx.goals = [{ goal_type: 'hypertrophy', training_days_per_week: 4 }];
     const { facts } = resolveClientFacts(ctx);
-    expect(facts.training_days).toEqual({
-      value: 4, source: 'pt_goals.training_days_per_week', origin: 'recorded',
-    });
+    expect(facts.training_days.origin).toBe('missing');
   });
 
-  test('enrolment still wins over the goal, and the goal is reported', () => {
+  test('enrolment alone does not report goal programmed days as a disagreement', () => {
     const ctx = bare({ sessions_per_week: 3 });
     ctx.goals = [{ training_days_per_week: 5 }];
     const { facts } = resolveClientFacts(ctx);
     expect(facts.training_days.value).toBe(3);
-    expect(facts.training_days.conflicts).toContainEqual({
-      source: 'pt_goals.training_days_per_week', value: 5,
-    });
-  });
-
-  test('free-text frequency is used only when it is a plain 1-7', () => {
-    expect(resolveClientFacts(bare({ frequency: '5' })).facts.training_days.value).toBe(5);
-    expect(resolveClientFacts(bare({ frequency: 'thrice weekly' })).facts.training_days.origin).toBe('missing');
-    expect(resolveClientFacts(bare({ frequency: '9' })).facts.training_days.origin).toBe('missing');
+    expect(facts.training_days.conflicts).toBeUndefined();
   });
 
   test('countDays refuses nonsense rather than lowering the frequency quietly', () => {
@@ -305,7 +287,7 @@ describe('equipment', () => {
 
   test('a preferred-day pattern on the goal is used when enrolment holds none', () => {
     // pt_goals.preferred_training_days is TEXT[], so pg hands back an array.
-    const ctx = bare();
+    const ctx = bare({ sessions_per_week: 3 });
     ctx.goals = [{ training_days_per_week: 3, preferred_training_days: ['Monday', 'Wednesday', 'Friday'] }];
     expect(resolveClientFacts(ctx).facts.preferred_days).toEqual({
       value: 'Monday, Wednesday, Friday',
@@ -317,7 +299,10 @@ describe('equipment', () => {
   test('short and long weekday names are the same days, not a conflict', () => {
     // Enrolment writes "Mon, Wed, Fri"; the Goal wizard writes the full names.
     // Normalise before comparing or every client with both is flagged.
-    const ctx = bare({ preferred_training_days: 'Mon, Wed, Fri' });
+    const ctx = bare({
+      sessions_per_week: 3,
+      preferred_training_days: 'Mon, Wed, Fri',
+    });
     ctx.goals = [{ preferred_training_days: 'Monday, Wednesday, Friday' }];
     const { facts } = resolveClientFacts(ctx);
     expect(facts.preferred_days.value).toBe('Monday, Wednesday, Friday');
@@ -449,17 +434,17 @@ describe('the client interview, as the model reads it', () => {
     expect(text).not.toContain('Training challenges:');
   });
 
-  test('reads sitting hours and meal regularity from Lifestyle, with the interview as fallback', () => {
+  test('reads sitting hours and meal regularity from the Interview, with Lifestyle as fallback', () => {
     const owned = describeInterview(
       { lifestyle_sitting_hours: 8, lifestyle_meal_regularity: 'inconsistent' },
       { sitting_hours: '5.5', meal_regularity: 'regular' },
     );
-    expect(owned).toContain('Sitting hours a day: 5.5');
-    expect(owned).toContain('Meal regularity: regular');
-    expect(owned).not.toContain('Sitting hours a day: 8');
+    expect(owned).toContain('Sitting hours a day: 8');
+    expect(owned).toContain('Meal regularity: inconsistent');
+    expect(owned).not.toContain('Sitting hours a day: 5.5');
 
-    const legacy = describeInterview({ lifestyle_sitting_hours: 8, lifestyle_meal_regularity: 'irregular' });
-    expect(legacy).toContain('Sitting hours a day: 8');
-    expect(legacy).toContain('Meal regularity: irregular');
+    const legacy = describeInterview({}, { sitting_hours: '5.5', meal_regularity: 'regular' });
+    expect(legacy).toContain('Sitting hours a day: 5.5');
+    expect(legacy).toContain('Meal regularity: regular');
   });
 });
