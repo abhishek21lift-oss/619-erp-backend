@@ -944,13 +944,16 @@ app.use('/api/diet',              ...gate('programs'), require('./routes/diet'))
 // different system and is still mounted above.
 
 // MUST precede the generic '/api/integrations' mount below. integrations.js
-// owns '/:id/connect' and '/:id/disconnect' over a table of API keys, so
-// without this line '/whatsapp/connect' would match '/:id/connect' with
-// id='whatsapp' — storing an api_key nothing reads and reporting success.
+// owns POST '/:id/disconnect' over a table of API keys, so without this line
+// '/whatsapp/disconnect' would match it with id='whatsapp' — clearing an
+// unrelated legacy row instead of running the gateway's own handler.
+//
+// Connectivity belongs to Communication now (settings/integrations is gone),
+// so the WhatsApp pairing API follows the communication feature flag.
 //
 // gate() is auth + feature flag and says nothing about role (see its comment
 // above); routes/whatsapp.js applies requireTrainer itself.
-app.use('/api/integrations/whatsapp', ...gate('integrations'), require('./routes/whatsapp'));
+app.use('/api/integrations/whatsapp', ...gate('communication'), require('./routes/whatsapp'));
 app.use('/api/integrations',      ...gate('integrations'), require('./routes/integrations'));
 app.use('/api/campaigns',         ...gate('communication'), require('./routes/campaigns'));
 app.use('/api/offers',            ...gate('communication'), require('./routes/offers'));
