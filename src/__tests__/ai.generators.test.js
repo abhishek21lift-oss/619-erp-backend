@@ -66,7 +66,7 @@ app.use('/api/ai', require('../routes/ai'));
 const CLIENT = {
   id: 'client-1', name: 'Priya Sharma', gender: 'female', dob: '1992-05-10',
   weight: 65, height: 160, goal: 'weight_loss', injuries: null,
-  workout_experience_level: 'beginner', frequency: '4',
+  workout_experience_level: 'beginner', frequency: '4', sessions_per_week: 4,
   health_conditions: 'None', previous_trainer_experience: false,
 };
 
@@ -284,7 +284,7 @@ describe('workout/generate', () => {
     expect(prompt).toContain('Height (cm): 160');
     expect(prompt).toContain('Goal: fat_loss'); // pt_clients.goal weight_loss, classified
     expect(prompt).toContain('Experience level: beginner');
-    expect(prompt).toContain('Training days per week: 4'); // pt_clients.frequency
+    expect(prompt).toContain('Training days per week: 4'); // pt_clients.sessions_per_week
     expect(prompt).toContain('Goal target: 68 kg');        // active pt_goals
     expect(prompt).toContain('Currently assigned plan: Foundation (since 2026-01-05)');
     expect(prompt).toContain('Generate a 8-week workout plan'); // from active assignment dates
@@ -1217,7 +1217,7 @@ describe('workout quality & structure (prompt contract)', () => {
 
   test('training frequency is respected — exactly the client\'s days per week (3)', async () => {
     const { prompt } = await generate({
-      'FROM pt_clients WHERE id=$1': [{ ...CLIENT, frequency: '3' }],
+      'FROM pt_clients WHERE id=$1': [{ ...CLIENT, sessions_per_week: 3 }],
     });
     expect(prompt).toContain('Training days per week: 3');
     expect(prompt).toContain('Generate exactly 3 sessions per week');

@@ -112,7 +112,7 @@ describeIf('client data ownership Phase 1, against a real database', () => {
   });
 
   // ─── Interview ────────────────────────────────────────────────────────────
-  describe('Client Interview owns only the quick screen', () => {
+  describe('Client Interview owns the quick screen and conversation answers', () => {
     test('a write to a Lifestyle field is refused before anything is stored', async () => {
       const clientId = await newClient('Interview Refuse');
       const r = await request().post(`/api/pt-os/clients/${clientId}/interviews`).send({
@@ -127,22 +127,16 @@ describeIf('client data ownership Phase 1, against a real database', () => {
       expect(movedWarnings()).toHaveLength(1);
     });
 
-    test('sitting hours and meal regularity are refused; training days are stored', async () => {
+    test('sitting hours, meal regularity and training days are stored on the Interview', async () => {
       const clientId = await newClient('Interview Own');
-      const moved = await request().post(`/api/pt-os/clients/${clientId}/interviews`).send({
-        lifestyle_sitting_hours: '6', lifestyle_meal_regularity: 'regular',
-      });
-      expect(moved.status).toBe(422);
-      expect(moved.body.error.fields.map((f) => f.field).sort())
-        .toEqual(['lifestyle_meal_regularity', 'lifestyle_sitting_hours']);
-
       const r = await request().post(`/api/pt-os/clients/${clientId}/interviews`).send({
+        lifestyle_sitting_hours: '6', lifestyle_meal_regularity: 'regular',
         lifestyle_training_days: 4, occupation_other_details: 'Site supervisor',
       });
       expect(r.status).toBe(201);
       expect(r.body.data.lifestyle_training_days).toBe(4);
-      expect(r.body.data.lifestyle_sitting_hours).toBeNull();
-      expect(r.body.data.lifestyle_meal_regularity).toBeNull();
+      expect(Number(r.body.data.lifestyle_sitting_hours)).toBe(6);
+      expect(r.body.data.lifestyle_meal_regularity).toBe('regular');
     });
 
     test('a legacy draft whose only answer is in a moved column can still be completed', async () => {
@@ -237,16 +231,17 @@ describeIf('client data ownership Phase 1, against a real database', () => {
       const r = await request().post('/api/progress/lifestyle-assessments').send({
         client_id: clientId,
         sleep_duration_hours: 7, sleep_quality: 7, stress_level: 4,
-        occupation_type: 'desk_job', daily_steps_bracket: '5000_8000',
+        daily_steps_bracket: '5000_8000',
         smoking_status: 'never', alcohol_status: 'never', drinks_per_week: 0,
         screen_time_bracket: '4_6', energy_level: 6, recovery_quality: 'good',
       });
       expect(r.status).toBe(201);
       const { rows: [row] } = await pool.query(
-        `SELECT water_intake_liters, workout_experience_level, food_preferences,
+        `SELECT occupation_type, water_intake_liters, workout_experience_level, food_preferences,
                 meal_frequency, breakfast_habit, late_night_eating, motivation_to_exercise
            FROM pt_lifestyle_assessments WHERE client_id = $1`, [clientId]);
       expect(row).toEqual({
+        occupation_type: null,
         water_intake_liters: null, workout_experience_level: null, food_preferences: null,
         meal_frequency: null, breakfast_habit: null, late_night_eating: null, motivation_to_exercise: null,
       });
@@ -350,7 +345,7 @@ describeIf('client data ownership Phase 1, against a real database', () => {
         .send({ client_id: clientId, meals_per_day: 3 });
       for (const [field, value, owner] of [
         ['alcoholic_drinks_per_week', 3, 'Lifestyle'],
-        ['meal_timing_consistency', 'consistent', 'Lifestyle'],
+        ['meal_timing_consistency', 'consistent', 'Client Interview'],
         ['medical_conditions', ['asthma'], 'PAR-Q'],
       ]) {
         const p = await request().patch(`/api/progress/nutrition-assessments/${c.body.data.id}`)

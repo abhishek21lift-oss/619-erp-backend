@@ -143,6 +143,12 @@ describe('structured interview answers are checked before the database', () => {
     expect(pool.query.mock.calls[1][1].at(-1)).toBeNull();
   });
 
+  it('refuses to complete when only the trainer summary is filled in', async () => {
+    const err = await attempt({ status: 'completed', notes: 'Only the trainer wrote something.' }).catch((e) => e);
+    expect(err).toBeInstanceOf(InterviewInputError);
+    expect(pool.query).not.toHaveBeenCalled();
+  });
+
   it('completes on a challenge list alone, but still refuses an empty interview', async () => {
     pool.query.mockResolvedValueOnce({ rowCount: 1 });
     pool.query.mockResolvedValueOnce({ rows: [{ id: 'interview-1', status: 'completed' }] });
@@ -176,13 +182,23 @@ describe('structured interview answers are checked before the database', () => {
     await attempt({
       lifestyle_occupation: 'desk_job', lifestyle_screen_time: '<2', lifestyle_sleep_hours: 7,
       lifestyle_smoking: 'never', lifestyle_alcohol: 'never',
-      lifestyle_sitting_hours: '6', lifestyle_meal_regularity: 'regular',
     });
     const insertSql = pool.query.mock.calls[1][0];
     for (const column of ['lifestyle_occupation', 'lifestyle_screen_time', 'lifestyle_sleep_hours',
-      'lifestyle_smoking', 'lifestyle_alcohol', 'lifestyle_sitting_hours', 'lifestyle_meal_regularity']) {
+      'lifestyle_smoking', 'lifestyle_alcohol']) {
       expect(insertSql).not.toContain(column);
     }
+  });
+
+  it('writes the sitting and meal-regularity answers Interview owns', async () => {
+    pool.query.mockResolvedValueOnce({ rowCount: 1 });
+    pool.query.mockResolvedValueOnce({ rows: [{ id: 'interview-1' }] });
+    await attempt({ lifestyle_sitting_hours: '6', lifestyle_meal_regularity: 'regular' });
+    const insertSql = pool.query.mock.calls[1][0];
+    const insertParams = pool.query.mock.calls[1][1];
+    expect(insertSql).toContain('lifestyle_sitting_hours');
+    expect(insertSql).toContain('lifestyle_meal_regularity');
+    expect(insertParams).toEqual(expect.arrayContaining([6, 'regular']));
   });
 
   it('still completes a legacy draft whose only answers are in moved columns', async () => {

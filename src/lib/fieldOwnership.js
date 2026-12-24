@@ -44,4 +44,16 @@ function rejectMovedFields(req, res, route, ownership) {
   return true;
 }
 
-module.exports = { movedFields, rejectMovedFields };
+/**
+ * Route middleware form of rejectMovedFields. Mount it before validate():
+ * Zod's parse strips unknown keys, so a moved-field check after validate
+ * would never see the refused field.
+ */
+function rejectMovedFieldsMiddleware(route, ownership) {
+  return function guardMovedFields(req, res, next) {
+    if (rejectMovedFields(req, res, route, ownership)) return;
+    next();
+  };
+}
+
+module.exports = { movedFields, rejectMovedFields, rejectMovedFieldsMiddleware };

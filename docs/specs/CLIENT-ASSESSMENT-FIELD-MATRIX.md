@@ -5,7 +5,7 @@
 | Date | 2026-11-03 |
 | Purpose | Complete field inventory with current location, input, mandatory status, validation, target owner, and migration impact. |
 | Rule | One data point = one owner = one source of truth. Snapshots are evidence, not competing live values. |
-| Status | Ownership target with Phases 0–3 enforced and Phase 4 verified against a synthetic production-shaped fixture. No schema change has been made. See §16 and `../implementation/PHASE4-PRODUCTION-INTEGRITY-REPORT.md`. |
+| Status | Ownership target implemented and ported to clean branches based on `origin/main` (2026-12-25, uncommitted; commit/push/PR pending approval), with Phases 0–3 enforced and Phase 4 verified only against a synthetic production-shaped fixture. No destructive schema change has been made; migration 262 adds three nullable Interview columns, and production already has those columns/constraints from its 2026-11-04 apply (read-only verified 2026-12-25). Production runtime/UI evidence remains BLOCKED. See §16, §17, §19 and `../implementation/PHASE4-PRODUCTION-INTEGRITY-REPORT.md`. |
 
 ## Legend
 
@@ -37,7 +37,7 @@ Migration impact values: `none` (no schema change), `stop-write` (code only), `d
 | Emergency phone | `pt_clients.emergency_phone` | tel | O | Required if name present | Indian mobile regex | Add Client | none; align with consent/PAR-Q |
 | Emergency relationship | `pt_clients.emergency_contact_relationship` | text | C | Required if contact or phone present | max 100; UI requires | Add Client | none |
 | Address | `pt_clients.address` | textarea | O | — | max 1000 | Add Client | none |
-| Occupation | `pt_clients.occupation` | text | O | — | max 100 | Lifestyle | deprecate; stop writing |
+| Occupation | `pt_clients.occupation` | text | O | — | max 100 | Interview (legacy fallback) | deprecate; stop writing |
 | Client source | `pt_clients.client_source` | select | O | — | closed set Walk-in, Instagram, WhatsApp, Referral, Existing Member, Google, Website, Other; blank allowed | Add Client | none |
 | Trainer assignment | `pt_clients.trainer_id` / `trainer_name` | select | O | — | resolved to a studio trainer | Add Client | none |
 | Enrolment term / package | `pt_clients.pt_start_date`, `pt_end_date`, `duration_months`, package amounts, `pt_package_id` | date/number/select | C | Enrolment only; create with a package is refused until screening | dates, amounts, duration 1–120 | Add Client | none |
@@ -123,7 +123,7 @@ Migration impact values: `none` (no schema change), `stop-write` (code only), `d
 | Blood group | `pt_parq_forms.blood_group` | select | O | — | max 10 | PAR-Q | none |
 | Height | `pt_parq_forms.height_cm` | number | O | — | numeric | PAR-Q (Snapshot) | none |
 | Weight | `pt_parq_forms.weight_kg` | number | O | — | numeric | PAR-Q (Snapshot) | none |
-| BMI | `pt_parq_forms.bmi` | number | Derived | — | currently accepts client value; computes only if absent | PAR-Q (Snapshot) | stop-write; always compute |
+| BMI | `pt_parq_forms.bmi` | number | Derived | — | server always computes from height/weight; supplied value ignored with a warning | PAR-Q (Snapshot) | stop-write; always compute |
 | Trainer name | `pt_parq_forms.trainer_name` | text | O | — | max 255 | PAR-Q | none |
 
 ### 3.2 Current health (`current_health` JSONB)
@@ -152,6 +152,8 @@ All optional unless stated; values are boolean + free text details unless noted.
 | Pain location | `pain_location` | text | C | If pain | PAR-Q |
 | Pain description | `pain_description` | text | C | If pain | PAR-Q |
 
+Moved legacy keys in this object are filtered from writes with a warning; older stored values stay readable and are never dropped by an edit.
+
 ### 3.3 Past history (`past_history` JSONB)
 
 All optional; boolean unless noted.
@@ -173,13 +175,15 @@ All optional; boolean unless noted.
 | Surgeries | `surgeries` | PAR-Q |
 | Hospitalization | `hospitalization` | PAR-Q |
 | Exercise history | `exercise_history` (text) | PAR-Q |
-| Occupation | `occupation` (text) | **Lifestyle** (stop accepting/writing in PAR-Q; render legacy only) |
+| Occupation | `occupation` (text) | **Interview** (stop accepting/writing in PAR-Q; render legacy only) |
 | Work posture | `work_posture` (text) | PAR-Q (medical context) |
 | Daily sitting hours | `daily_sitting_hours` (number) | **Interview** (stop accepting/writing in PAR-Q; render legacy only) |
 | Previous injuries | `previous_injuries` (text) | PAR-Q |
 | Previous physiotherapy | `previous_physiotherapy` | PAR-Q |
 | Previous trainer | `previous_trainer` | PAR-Q |
 | Exercise experience | `exercise_experience` (text) | PAR-Q |
+
+Moved legacy keys (`occupation`, `daily_sitting_hours`) are filtered from writes with a warning; older stored values stay readable and are never dropped by an edit.
 
 ### 3.4 Family history (`pt_family_medical_history`)
 
@@ -251,24 +255,33 @@ All optional; boolean unless noted.
 
 | Field / data point | Current location | Input | Req | Conditional | Current validation | Target owner | Migration impact |
 |---|---|---|---|---|---|---|---|
-| Training history | `pt_client_interviews.training_history` | textarea | O | — | max 2000 | Interview | none |
-| Pain and injuries | `pt_client_interviews.pain_and_injuries` | textarea | O | — | max 2000 | Interview (current narrative) | none |
-| Lifestyle | `pt_client_interviews.lifestyle` | textarea | O | — | max 2000 | Interview | none |
-| Motivation | `pt_client_interviews.motivation` | textarea | O | — | max 2000 | Interview | none |
-| Availability | `pt_client_interviews.availability` | textarea | O | — | max 1000 | Interview | none |
-| Preferences | `pt_client_interviews.preferences` | textarea | O | — | max 1000 | Interview | none |
-| Notes | `pt_client_interviews.notes` | textarea | O | — | max 2000 | Interview | none |
-| Sitting hours | `lifestyle_sitting_hours` | select band → number | O | — | 0–24 numeric; UI stores midpoint | Interview | none |
-| Meal regularity | `lifestyle_meal_regularity` | select | O | — | regular, irregular, inconsistent | Interview | none |
-| Training days | `lifestyle_training_days` | select | O | — | 0–7 integer | Interview (availability) | none |
-| Occupation | `lifestyle_occupation` | select | Legacy | — | enum; not written by UI | Lifestyle | deprecate |
-| Screen time | `lifestyle_screen_time` | select | Legacy | — | enum; not written by UI | Lifestyle | deprecate |
-| Sleep hours | `lifestyle_sleep_hours` | number | Legacy | — | 0–24; not written by UI | Lifestyle | deprecate |
-| Smoking | `lifestyle_smoking` | select | Legacy | — | enum; not written by UI | Lifestyle | deprecate |
-| Alcohol | `lifestyle_alcohol` | select | Legacy | — | enum; not written by UI | Lifestyle | deprecate |
-| Interviewed by | `interviewed_by` | hidden | O | — | FK users | Interview | none |
-| Status | `status` | select | R | — | draft/completed; completed requires an answer | Interview | none |
-| Completed at | `completed_at` | timestamp | C | Completed | consistency CHECK with status | Interview | none |
+| Occupation type | `pt_client_interviews.occupation_type` | select | O | — | 11-value enum; asked in wizard | Interview | additive |
+| Occupation detail | `pt_client_interviews.occupation_other_details` | text | C | `occupation_type = other` | max 500; asked in wizard | Interview | none |
+| Work type | `pt_client_interviews.job_details` | textarea | O | — | max 2000; asked in wizard | Interview | none |
+| Sitting hours | `pt_client_interviews.lifestyle_sitting_hours` | number | O | — | 0–24 numeric (0.5 step); asked in wizard | Interview | none |
+| Previous workout experience | `pt_client_interviews.previous_workout_experience` | select | O | — | never/beginner/intermediate/advanced; asked in wizard | Interview | none |
+| Sports participation | `pt_client_interviews.sports_participation` | select | O | — | never/previously/currently; asked in wizard | Interview | additive |
+| Training history | `pt_client_interviews.training_history` | textarea | O | — | max 2000; asked in wizard as Previous physical activities | Interview | none |
+| Preferences | `pt_client_interviews.preferences` | textarea | O | — | max 1000; asked in wizard as Exercise preferences | Interview | none |
+| Barriers | `pt_client_interviews.training_challenges` | multi-select chips | O | — | canonical keys (12 values, including `other`) | Interview | none (migration 254) |
+| Barrier detail | `pt_client_interviews.challenge_other` | text | C | `other` selected | max 500 | Interview | none |
+| Motivation | `pt_client_interviews.motivation` | textarea | O | — | max 2000; asked in wizard | Interview | none |
+| Programme readiness | `pt_client_interviews.programme_readiness` | number | O | — | 1–10 integer; asked in wizard | Interview | additive |
+| Trainer summary | `pt_client_interviews.notes` | textarea | O | — | max 2000; private, excluded from progress/completion | Interview | none |
+| Pain and injuries | `pt_client_interviews.pain_and_injuries` | textarea | Legacy | — | max 2000; API readable/writable; not asked by wizard | Interview (current narrative, legacy) | none |
+| Lifestyle narrative | `pt_client_interviews.lifestyle` | textarea | Legacy | — | max 2000; API readable/writable; not asked by wizard | Interview (legacy) | none |
+| Availability | `pt_client_interviews.availability` | textarea | Legacy | — | max 1000; API readable/writable; not asked by wizard | Interview (legacy) | none |
+| Important statements | `pt_client_interviews.important_client_statements` | textarea | Legacy | — | max 2000; API readable/writable; not asked by wizard | Interview (legacy) | none |
+| Meal regularity | `pt_client_interviews.lifestyle_meal_regularity` | select | Legacy | — | regular/irregular/inconsistent; API readable/writable; not asked by wizard | Interview (quick screen, legacy) | deprecate |
+| Training days | `pt_client_interviews.lifestyle_training_days` | select | Legacy | — | 0–7 integer; API readable/writable; not asked by wizard | Interview (availability, legacy) | deprecate |
+| Occupation (legacy) | `pt_client_interviews.lifestyle_occupation` | select | Legacy | — | enum; read-only legacy; not written | Lifestyle | deprecate |
+| Screen time | `pt_client_interviews.lifestyle_screen_time` | select | Legacy | — | enum; read-only legacy; not written | Lifestyle | deprecate |
+| Sleep hours | `pt_client_interviews.lifestyle_sleep_hours` | number | Legacy | — | 0–24; read-only legacy; not written | Lifestyle | deprecate |
+| Smoking | `pt_client_interviews.lifestyle_smoking` | select | Legacy | — | enum; read-only legacy; not written | Lifestyle | deprecate |
+| Alcohol | `pt_client_interviews.lifestyle_alcohol` | select | Legacy | — | enum; read-only legacy; not written | Lifestyle | deprecate |
+| Interviewed by | `pt_client_interviews.interviewed_by` | hidden | O | — | FK users | Interview | none |
+| Status | `pt_client_interviews.status` | select | R | — | draft/completed; completed requires an answer | Interview | none |
+| Completed at | `pt_client_interviews.completed_at` | timestamp | C | Completed | consistency CHECK with status | Interview | none |
 
 ---
 
@@ -421,23 +434,25 @@ All optional; boolean unless noted.
 | Custom metric | `routine_blueprint.k11.measure.custom` | text | C | Custom metric | sanitized | Goal | none |
 | Target date | `target_date` | date | O | — | today or later | Goal | none |
 | Priority | `priority_goal` | text | O | — | max 50 | Goal | none |
-| Motivation reason | `motivation_reason` | textarea | O | — | max 2000 | Goal | none |
+| Motivation reason | `motivation_reason` | server snapshot (read-only) | O | On create | max 2000; create-only, PATCH refuses `FIELD_MOVED` | Goal (snapshot from Client Interview) | none |
 | Motivation level | `motivation_level` | number | O | — | 1–10 | Goal | none |
 | Commitment level | `commitment_level` | number | O | — | 1–10 | Goal | none |
 | Confidence level | `routine_blueprint.coaching.confidence_level` | number | O | — | 1–10 | Goal | none |
-| Biggest challenges | `biggest_challenges` | multi-select | O | — | max 20, item max 200 | Goal | none |
+| Biggest challenges | `biggest_challenges` | server snapshot (read-only) | O | On create | max 20, item max 200; stored canonical Interview keys or legacy labels; create-only, PATCH refuses `FIELD_MOVED` | Goal (snapshot from Client Interview; plans and scores Goal-owned) | none |
 | Barrier plans | `routine_blueprint.coaching.barrier_plans` | structured | O | Per challenge | JSONB | Goal | none |
-| Readiness: meal prep | `lifestyle_readiness.meal_prep_possible` | yes/no | O | — | boolean | Goal | none |
-| Readiness: water | `lifestyle_readiness.drink_enough_water` | yes/no | O | — | boolean | Goal | none |
-| Readiness: family support | `lifestyle_readiness.family_support` | yes/no | O | — | boolean | Goal | none |
-| Readiness: medical restrictions | `lifestyle_readiness.medical_restrictions` | yes/no | O | — | boolean; feeds risk factors | Goal | none |
-| Readiness: consistent schedule | `lifestyle_readiness.consistent_schedule` | yes/no | O | — | boolean | Goal | none |
-| Readiness: regular training time | `lifestyle_readiness.regular_training_time` | yes/no | O | — | boolean | Goal | none |
-| Readiness: stress managed | `lifestyle_readiness.stress_managed` | yes/no | O | — | boolean | Goal | none |
-| Readiness: willing to track | `lifestyle_readiness.willing_to_track` | yes/no | O | — | boolean | Goal | none |
-| Readiness score | `lifestyle_readiness_score` | derived | — | — | 0–100 server | Goal | none |
-| Starting weight | `starting_weight` | number | C | Snapshot | 25–350; manual or latest test | Goal (Snapshot) | none |
-| Starting body fat | `starting_body_fat_pct` | number | C | Snapshot | 2–75 | Goal (Snapshot) | none |
+| Readiness: can train 4–6 days | `lifestyle_readiness.can_train_4_6_days` | yes/no | O | — | boolean; scored | Goal | none |
+| Readiness: meal prep | `lifestyle_readiness.meal_prep_possible` | yes/no | O | — | boolean; scored | Goal | none |
+| Readiness: sleep 7–8 hours | `lifestyle_readiness.sleep_7_8_hours` | yes/no | O | — | boolean; scored | Goal | none |
+| Readiness: water | `lifestyle_readiness.drink_enough_water` | yes/no | O | — | boolean; scored | Goal | none |
+| Readiness: family support | `lifestyle_readiness.family_support` | yes/no | O | — | boolean; scored | Goal | none |
+| Readiness: medical restrictions | `lifestyle_readiness.medical_restrictions` | yes/no | O | — | boolean; scored (inverted); feeds risk factors | Goal | none |
+| Routine: consistent schedule | `lifestyle_readiness.consistent_schedule` | yes/no | O | — | boolean; shaping only, not scored | Goal | none |
+| Routine: regular training time | `lifestyle_readiness.regular_training_time` | yes/no | O | — | boolean; shaping only, not scored | Goal | none |
+| Routine: stress managed | `lifestyle_readiness.stress_managed` | yes/no | O | — | boolean; shaping only, not scored | Goal | none |
+| Routine: willing to track | `lifestyle_readiness.willing_to_track` | yes/no | O | — | boolean; shaping only, not scored | Goal | none |
+| Readiness score | `lifestyle_readiness_score` | derived | — | — | 0–100 server, from the six scored readiness booleans | Goal | none |
+| Starting weight | `starting_weight` | server snapshot (read-only) | C | On create | 25–350; create-only, latest Fitness Testing value or manual fallback only when no test; PATCH refuses `FIELD_MOVED` | Goal (Snapshot) | none |
+| Starting body fat | `starting_body_fat_pct` | server snapshot (read-only) | C | On create | 2–75; create-only, latest Fitness Testing value or manual fallback only when no test; PATCH refuses `FIELD_MOVED` | Goal (Snapshot) | none |
 | Programmed training days | `training_days_per_week` | number | O | — | 1–7 | Goal | none |
 | Preferred days | `preferred_training_days` | multi-select | O | — | 7 weekdays | Goal | none |
 | Training split | `training_split` | text | O | — | max 100 | Goal | none |
@@ -473,8 +488,12 @@ All optional; boolean unless noted.
 | Wake time | `wake_time` | time | O | — | time | Lifestyle | none |
 | Sleep quality | `sleep_quality` | number | O | — | 1–10 | Lifestyle | none |
 | Stress level | `stress_level` | number | O | — | 1–10 | Lifestyle | none |
+| Mental health perception | `mental_health_perception` | number | O | — | 1–10 | Lifestyle | additive |
+| Stress management techniques | `stress_management_techniques` | multi-select | O | — | 12-value enum, max 12; `none` exclusive | Lifestyle | additive |
 | Water intake | `water_intake_liters` | number | Legacy | — | 0–10 | Nutrition | deprecate |
-| Occupation | `occupation_type` | select | O | — | 11-value enum | Lifestyle | none |
+| Occupation | `occupation_type` | snapshot | O | — | 11-value enum; persisted from the latest Interview answer | Lifestyle (scoring snapshot from Client Interview; not asked in the wizard) | none |
+| Meal regularity | `meal_regularity` | select | Legacy | — | regular/irregular/inconsistent; API write refused (Client Interview owns); read fallback only | Interview (legacy) | deprecate |
+| Sitting hours | `sitting_hours` | number | Legacy | — | 0–24; API write refused (Client Interview owns); read fallback only | Interview (legacy) | deprecate |
 | Daily steps | `daily_steps_bracket` | select | O | — | 5 bands | Lifestyle | none |
 | Workout experience | `workout_experience_level` | select | O | — | beginner/intermediate/advanced/athlete | Add Client (display) | stop-write |
 | Years of experience | `years_of_experience` | number | O | — | 0–80 | Lifestyle | none |
@@ -490,7 +509,7 @@ All optional; boolean unless noted.
 | Screen time | `screen_time_bracket` | select | O | — | 5 bands | Lifestyle | none |
 | Travel frequency | `travel_frequency` | select | O | — | rarely/monthly/weekly/daily | Lifestyle | none |
 | Energy level | `energy_level` | number | O | — | 1–10 | Lifestyle | none |
-| Motivation to exercise | `motivation_to_exercise` | number | Legacy | — | 1–10; API-only, not asked by the wizard | Goal | deprecate; stop-write |
+| Motivation to exercise | `motivation_to_exercise` | number | Legacy | — | 1–10; API write refused (Goal owns), not asked by the wizard | Goal | deprecate; stop-write |
 | Recovery quality | `recovery_quality` | select | O | — | poor/average/good/excellent | Lifestyle | none |
 | Coach notes | `coach_notes` JSONB | textarea map | O | — | key max 60, value max 2000 | Lifestyle | none |
 | Sleep score | `sleep_score` | derived | — | — | server | Lifestyle | none |
@@ -529,7 +548,7 @@ All optional; boolean unless noted.
 | Dinner regularity | `dinner_regularity` | select | O | — | daily/sometimes/never | Nutrition | none |
 | Snacks per day | `snacks_per_day` | number | O | — | 0–15 | Nutrition | none |
 | Late-night eating | `late_night_eating` | boolean | O | — | boolean | Nutrition | none |
-| Meal timing consistency | `meal_timing_consistency` | select (still asked) | O | — | consistent/somewhat_consistent/inconsistent | Interview (quick screen) | stop-write; remove from form |
+| Meal timing consistency | `meal_timing_consistency` | legacy (not asked; refused on write) | Legacy | — | consistent/somewhat_consistent/inconsistent | Interview (quick screen) | stop-write; removed from form |
 | Eating out frequency | `eating_out_frequency` | select | O | — | rarely/weekly/frequently/daily | Nutrition | none |
 | Weekend eating habits | `weekend_eating_habits` | select | O | — | 3 values | Nutrition | none |
 | Eating behaviours | `eating_behaviours` | multi-select | O | — | max 30, item max 100 | Nutrition | none |
@@ -538,13 +557,13 @@ All optional; boolean unless noted.
 | Coffee cups | `coffee_cups_per_day` | number | O | — | 0–30 | Nutrition | none |
 | Soft drinks | `soft_drinks_per_day` | number | O | — | 0–30 | Nutrition | none |
 | Juices | `juices_per_day` | number | O | — | 0–30 | Nutrition | none |
-| Alcoholic drinks | `alcoholic_drinks_per_week` | number | Legacy | — | 0–100; API-only, not asked by the wizard | Lifestyle | deprecate |
+| Alcoholic drinks | `alcoholic_drinks_per_week` | number | Legacy | — | 0–100; API write refused (Lifestyle owns), not asked by the wizard | Lifestyle | deprecate |
 | Daily fluid intake | `daily_fluid_intake_liters` | derived | — | — | server | Nutrition | none |
 | Cravings | `cravings` | multi-select | O | — | max 30, item max 100 | Nutrition | none |
 | Craving frequency | `craving_frequency` | select | O | — | rare/sometimes/daily | Nutrition | none |
 | Meal preparer | `meal_preparer` | select | O | — | 8 values | Nutrition | none |
 | Nutrition budget | `nutrition_budget` | select | O | — | low/medium/high/premium | Nutrition | none |
-| Medical conditions | `medical_conditions` | multi-select (still asked) | O | — | max 30, item max 100 | PAR-Q | stop-write; replace with read-only PAR-Q summary |
+| Medical conditions | `medical_conditions` | legacy (not asked; refused on write) | Legacy | — | max 30, item max 100; wizard shows read-only PAR-Q summary with legacy fallback | PAR-Q | stop-write; replaced by read-only PAR-Q summary |
 | Medical notes | `medical_notes` | textarea | O | — | max 2000 | Nutrition | none |
 | Coach notes | `coach_notes` JSONB | textarea map | O | — | string map | Nutrition | none |
 | Diet quality score | `diet_quality_score` | derived | — | — | server | Nutrition | none |
@@ -574,7 +593,7 @@ All optional; boolean unless noted.
 | Functional tests | `mobility_tests` JSONB | structured | O | — | max 20; test ≤60; score 1–5; notes ≤500 | Mobility | none |
 | Grip strength | `grip_strength_kg` | number | O | — | 1–150 | Mobility | none |
 | Vertical jump | `vertical_jump_cm` | number | O | — | 1–150 | Mobility | none |
-| Sit-and-reach | `sit_reach_cm` | number | Legacy | — | −50–80 cm | Fitness Testing (inches) | deprecate |
+| Sit-and-reach | `sit_reach_cm` | number | Legacy | — | −50–80 cm; write refused with 422 `FIELD_MOVED` (null clear allowed); shown read-only on older rows | Fitness Testing (inches) | deprecate |
 | Balance | `balance_test_seconds` | number | O | — | 0–600 | Mobility | none |
 | Reaction time | `reaction_time_ms` | number | O | — | 50–3000 | Mobility | none |
 | Performance notes | `performance_notes` | textarea | O | — | max 2000 | Mobility | none |
@@ -595,7 +614,7 @@ All optional; boolean unless noted.
 | Side issues | `side_issues` | multi-select | O | — | max 20, item max 60 | Posture | none |
 | Back issues | `back_issues` | multi-select | O | — | max 20, item max 60 | Posture | none |
 | Other notes | `other_issue_notes` | textarea | O | — | max 1000 | Posture | none |
-| Coach notes | `coach_notes` JSONB | textarea map | O | — | string map | Posture | none |
+| Coach notes | `coach_notes` JSONB | legacy (not asked; write retired) | Legacy | — | string map; read fallback into summary on older rows | Posture (legacy) | deprecate |
 | Risk score | `posture_risk_score` | derived | — | — | 0–100 server | Posture | none |
 | Risk level | `posture_risk_level` | derived | — | — | Low/Moderate/High | Posture | none |
 | Referrals | derived on read | — | — | Scoliosis | text list | Posture | none |
@@ -656,23 +675,23 @@ All optional; boolean unless noted.
 | D5 | Health conditions | `pt_clients.health_conditions`, `pt_parq_forms.current_health`, `pt_nutrition_assessments.medical_conditions` | PAR-Q owns; others stop writing, read fallback. | Keep columns |
 | D6 | Injuries | `pt_clients.injuries`, `pt_parq_forms.past_history.previous_injuries`, `pt_client_interviews.pain_and_injuries` | PAR-Q owns medical history; Interview owns current narrative; `pt_clients` legacy. | Keep columns |
 | D7 | Workout experience | `pt_clients.workout_experience_level`, `pt_lifestyle_assessments.workout_experience_level` | Add Client/enrolment owns; Lifestyle displays. | Keep column |
-| D8 | Occupation | `pt_lifestyle_assessments.occupation_type`, `pt_client_interviews.lifestyle_occupation`, `pt_parq_forms.past_history.occupation`, `pt_clients.occupation`, consent snapshot | Lifestyle owns; Add Client/Interview/PAR-Q stop writing; consent snapshot stays. | Old values readable |
+| D8 | Occupation | `pt_lifestyle_assessments.occupation_type`, `pt_client_interviews.lifestyle_occupation`, `pt_parq_forms.past_history.occupation`, `pt_clients.occupation`, consent snapshot | Interview owns; Lifestyle keeps a scoring snapshot; Add Client and PAR-Q stop writing; consent snapshot stays. | Old values readable |
 | D9 | Screen time | Lifestyle, Interview | Lifestyle owns; Interview stops writing. | Old values readable |
 | D10 | Sleep hours | Lifestyle, Interview, PAR-Q | Lifestyle owns; others stop writing. | Old values readable |
 | D11 | Smoking | Lifestyle, Interview, PAR-Q | Lifestyle owns; others stop writing. | Old values readable |
 | D12 | Alcohol | Lifestyle, Interview, PAR-Q, Nutrition | Lifestyle owns; Nutrition stays fallback; others stop writing. | `resolveAlcohol` unchanged |
 | D13 | Water intake | Nutrition, Lifestyle, PAR-Q | Nutrition owns; Lifestyle reads; PAR-Q stops writing. | `resolveNutritionHabits` unchanged |
 | D14 | Meal frequency/breakfast/late-night | Nutrition, Lifestyle | Nutrition owns; Lifestyle reads. | Existing resolver |
-| D15 | Meal regularity | Interview, Nutrition `meal_timing_consistency` | Interview owns the quick screen; Nutrition retires the duplicate field. | Old Nutrition values readable |
+| D15 | Meal regularity | Interview, Lifestyle `meal_regularity`, Nutrition `meal_timing_consistency` | Interview owns the quick screen; Lifestyle and Nutrition retire the duplicate fields (writes refused, wizard does not ask). | Old Lifestyle/Nutrition values readable |
 | D16 | Food preferences | Nutrition `diet_preferences`, Lifestyle `food_preferences` | Nutrition owns; Lifestyle stops writing. | Old values readable |
-| D17 | Training days | Interview availability, Goal programmed days, `pt_clients.sessions_per_week` | Different facts: Interview availability, Goal prescription, client row enrolment fallback. | `client-facts` precedence unchanged |
+| D17 | Training days | Interview `lifestyle_training_days`, Goal programmed days, `pt_clients.sessions_per_week` | Different facts: Interview availability, Goal prescription, client row enrolment fallback. `client-facts` reads Interview `lifestyle_training_days` first, then `pt_clients.sessions_per_week`; preferred weekdays are reported only when their weekday count equals the resolved training days. | Preferred weekdays suppressed on count mismatch |
 | D18 | Sit-and-reach | Fitness flexibility (inches, scored), Mobility `sit_reach_cm` (cm, unscored) | Fitness owns; Mobility retires field. | Old mobility values readable |
 | D19 | 1RM | Fitness strength test, Strength Tracking | One `calc1RM`; row ownership by `assessment_id`. | Guard already exists |
 | D20 | PAR-Q consent vs informed consent | `pt_consent_records` (7 historical keys, 1 new), `pt_informed_consents` (10 keys) | PAR-Q attests answers; Consent owns legal attestations. Keep history. | Old PDFs render |
 | D21 | Medical clearance | PAR-Q clearance, Consent clearance upload | Two distinct gates: PAR-Q high risk; physician advised against. Show both in the client snapshot. | No change |
 | D22 | Workout experience in programming | `pt_clients`, `client_fitness_profiles`, Lifestyle | `client-facts` already reports precedence; keep. | No change |
 | D23 | Medical conditions in Nutrition | PAR-Q, Nutrition | PAR-Q owns; Nutrition reads and keeps notes only. | Old values readable |
-| D24 | `pt_clients.occupation` | Add Client, Lifestyle, Interview, PAR-Q, consent snapshot | Lifestyle owns; Add Client/Interview/PAR-Q stop writing; client column is a legacy fallback. | Old values readable |
+| D24 | `pt_clients.occupation` | Add Client, Lifestyle (scoring snapshot), Interview, PAR-Q, consent snapshot | Interview owns (`pt_client_interviews.occupation_type`); Lifestyle keeps a scoring snapshot from the latest Interview answer; Add Client and PAR-Q stop writing; `pt_clients.occupation` is a legacy fallback. | Old values readable |
 | D25 | Motivation to exercise | Goal `motivation_level`, Lifestyle `motivation_to_exercise` | Goal owns the 1–10 motivation score and its reason; Lifestyle stops writing. | Old values readable |
 
 ---
@@ -684,7 +703,7 @@ All optional; boolean unless noted.
 | Add Client | name, gender, mobile (UI); backend name | dob, WhatsApp, email, address, source, emergency | emergency relationship if contact/phone present |
 | Informed Consent | full name, 10 acknowledgements, exercise consent, client + trainer signatures | witness signature/name, physician block | physician fields if advised against; clearance if advised against and no PAR-Q clearance |
 | PAR-Q | full name, all 10 answers for submitted status | blood group, family history, trainer notes, clearance | clearance fields on approval; details on yes |
-| Interview | at least one answer for completed status | all fields | — |
+| Interview | at least one answer for completed status (API); wizard progress baseline is the 10 client questions | all client questions; trainer summary is private and excluded from progress/completion | occupation detail if `other`; barrier detail if `other`; sitting 0–24; readiness 1–10 |
 | Fitness Testing | client, date; BP unless acknowledged skip for exertion | most measurements | exertion tests need BP or skip; strength needs weight/reps unless direct |
 | Goal | goal type | most fields | target weight/body fat by goal type; K11 measure for non-weight goals |
 | Lifestyle | client, date | all answers | cigarette/years if smoker; drinks if alcohol |
@@ -721,7 +740,7 @@ The read-only D1–D25 audit on that fixture found 4,149 register rows where the
 | D3 consumer reads | Member weight goals, Transformations, the training brief, snapshot, coach card, and AI loader all read `pt_assessments`; `pt_os_measurements` is a logged legacy fallback only | Phase 4 suite; `weightSeries` and `getTransformations` cases |
 | D4/D22 goal | Active `pt_goals` wins; `client_fitness_profiles.goal` and `pt_clients.goal` are reported as conflicts in precedence order | goal precedence and disputed-value cases |
 | D5/D6/D23 medical | PAR-Q owns answered medical history; a draft PAR-Q answers nothing; legacy arrays remain readable fallbacks | draft-PAR-Q case and `resolveMedicalConditions` |
-| D13–D16 nutrition/lifestyle | Nutrition and Lifestyle own their facts; duplicates are stop-write and read-only fallbacks | write-path suites from Phases 1–2 |
+| D13–D16 nutrition/lifestyle | Nutrition owns its facts (D13, D14, D16); Lifestyle owns sleep/smoking/alcohol/screen; Interview owns meal regularity (D15); duplicates are stop-write and read-only fallbacks | write-path suites from Phases 1–2 plus the 2026-12-25 implementation checks |
 | D18 sit-and-reach | Fitness flexibility owns; Mobility `sit_reach_cm` is legacy-readable only | Mobility/Fitness suites |
 | D19 1RM | One `calc1RM`; strength rows are owned through `assessment_id` | Strength Tracking suites |
 | D20/D21 consent and clearance | PAR-Q attests answers; Consent owns legal attestation and physician clearance; both safety gates are visible together | both-safety-gates case |
@@ -763,10 +782,11 @@ None of this changes a field decision; it makes an existing one auditable.
 | Ownership guard | `scripts/phase6-ownership-guard.js` + `scripts/phase6-legacy-read-baseline.json` | Fails on a new write to `pt_os_measurements`/`client_fitness_profiles` or a legacy `pt_clients` fact, a new legacy-table read outside the baseline, a new direct AI client-fact query, or a baseline entry whose code was removed |
 | CI | `.github/workflows/ci.yml` | The guard runs with the lint job (no database); the guarded audit runs against `phase4_shape` in the test job, so the read-only proof cannot skip |
 
-Current guard result: **343 files scanned, 23 registered dependencies, PASS**.
-The 23 are 11 legacy reads, 2 deliberate legacy writes (the Fitness Testing
-cache sync) and 10 bounded AI direct reads. Each carries an owner, a reason and
-a sunset condition. A conflict is never auto-overwritten: only a `legacy_only`
+Current guard result (re-run 2026-12-25): **427 files scanned, 26 registered
+dependencies, PASS**. The 26 are 12 legacy reads, 4 deliberate legacy writes
+(the Fitness Testing cache sync for weight and height, plus the two DSAR
+erasure scrubs of the legacy medical/injury columns) and 10 bounded AI direct
+reads. Each carries an owner, a reason and a sunset condition. A conflict is never auto-overwritten: only a `legacy_only`
 row whose owner field is `NULL` and whose value comes from exactly one legacy
 source is backfill-eligible.
 
@@ -775,7 +795,7 @@ On the full `phase4_shape` fixture the guarded audit reports **981 legacy-only,
 `schema_removal.decision: NO-GO`. The scoped ORG_A run reports 908 / 581 /
 1,489 / 25. The production target has not been audited because no read-only
 production dump or replica has been supplied; fixture evidence is not a
-substitute. See `docs/implementation/PHASE6-PRODUCTION-READINESS-REPORT.md`.
+substitute. See `619-erp-backend/docs/implementation/PHASE6-PRODUCTION-READINESS-REPORT.md`.
 
 ## 18. Column-complete audit (Phase 7)
 
@@ -833,7 +853,7 @@ removal gate combines both reports; it can only become
 `ELIGIBLE_FOR_REVIEW` when the production run shows zero unresolved conflicts,
 zero legacy-only fact cells, zero populated ownerless columns, zero tenant
 findings, and zero unapplied candidates. See
-`docs/implementation/PHASE7-PRODUCTION-READINESS-REPORT.md`.
+`619-erp-backend/docs/implementation/PHASE7-PRODUCTION-READINESS-REPORT.md`.
 
 ## 19. Final closure (Phase 8)
 
@@ -852,7 +872,7 @@ The seven ownerless `pt_os_measurements` columns (`assignment_id`,
 (the member progress page); a drop would be a visible product change.
 
 Object-field legacy reads — which the SQL guard cannot see — are registered in
-§7 of `docs/implementation/PHASE8-FINAL-CLOSURE-REPORT.md`. The important ones
+§7 of `619-erp-backend/docs/implementation/PHASE8-FINAL-CLOSURE-REPORT.md`. The important ones
 all pass through `client-facts`, which is canonical-first and logs
 `ownership.deprecated_read` on every fallback.
 
@@ -860,7 +880,20 @@ The member self-service audit gap is closed: `PATCH /api/me/profile` now logs
 `client.contact.update` (only when a field actually changed) and
 `POST`/`DELETE /api/me/photo` log `client.photo.update`.
 
+**Post-closure ownership implementation (2026-12-25, local working trees).**
+The approved target ownership map was implemented without destructive schema
+changes: D8/D24 occupation belongs to the Client Interview (Lifestyle keeps
+only the scoring snapshot; Add Client and PAR-Q stop writing), D15 meal
+regularity belongs to the Interview, D18 Mobility `sit_reach_cm` writes are
+retired, Posture's legacy `coach_notes` write is retired, D17 `client-facts`
+training days read Interview first then enrolment with the preferred-weekday
+count guard, Goal motivation/barrier/starting values are create-only snapshots
+(PATCH refuses them with 422 `FIELD_MOVED`), and PAR-Q/Nutrition/Lifestyle
+retired writes warn and filter or reject per the tables above. Ownership guard
+re-run: 427 files, 26 registered, PASS. Real-DB integration suites remain
+BLOCKED locally without a test database; no production change was made.
+
 Verdicts remain **code PASS, production BLOCKED, schema removal NO-GO**. The
 blockers are unchanged and are not fixture-fixable: no production evidence,
 628 undecided conflicts, 27 unauthorized backfill candidates, and the seven
-ownerless columns. See `docs/implementation/PHASE8-FINAL-CLOSURE-REPORT.md`.
+ownerless columns. See `619-erp-backend/docs/implementation/PHASE8-FINAL-CLOSURE-REPORT.md`.

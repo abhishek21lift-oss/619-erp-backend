@@ -65,23 +65,23 @@ Status legend:
 | D5 | Health conditions | PAR-Q | `pt_clients.health_conditions`, Nutrition notes | Closed with fallback |
 | D6 | Injuries | PAR-Q medical history; Interview current narrative | `pt_clients.injuries` | Closed with fallback |
 | D7 | Workout experience | Client enrolment (`pt_clients.workout_experience_level`) | Lifestyle copy | Closed with fallback |
-| D8 | Occupation | Lifestyle | `pt_clients.occupation`, Interview, PAR-Q, consent snapshot | Closed with fallback |
+| D8 | Occupation | Client Interview (`pt_client_interviews.occupation_type`) | Lifestyle `occupation_type` (scoring snapshot), `pt_clients.occupation`, Interview `lifestyle_occupation`, PAR-Q, consent snapshot | Closed with fallback |
 | D9 | Screen time | Lifestyle | Interview | Closed with fallback |
 | D10 | Sleep hours | Lifestyle | Interview, PAR-Q | Closed with fallback |
 | D11 | Smoking | Lifestyle | Interview, PAR-Q | Closed with fallback |
 | D12 | Alcohol | Lifestyle | Nutrition | Closed with fallback |
 | D13 | Water intake | Nutrition | Lifestyle, PAR-Q | Closed with fallback |
 | D14 | Meal frequency / breakfast / late night | Nutrition | Lifestyle | Closed with fallback |
-| D15 | Meal regularity | Interview | Nutrition `meal_timing_consistency` | Closed with fallback |
+| D15 | Meal regularity | Interview | Lifestyle `meal_regularity`, Nutrition `meal_timing_consistency` | Closed with fallback |
 | D16 | Food preferences | Nutrition | Lifestyle `food_preferences` | Closed with fallback |
-| D17 | Training days | Three distinct facts: Interview availability, Goal prescription, `pt_clients.sessions_per_week` fallback | `client-facts` precedence | Closed |
+| D17 | Training days | Three distinct facts: Interview availability, Goal prescription, `pt_clients.sessions_per_week` fallback | `client-facts` reads Interview first then `pt_clients.sessions_per_week`; preferred weekdays suppressed when their count differs | Closed |
 | D18 | Sit-and-reach | Fitness flexibility | Mobility `sit_reach_cm` | Closed with fallback |
 | D19 | 1RM | Fitness strength test; Strength Tracking by `assessment_id` | — | Closed |
 | D20 | PAR-Q vs informed consent | Two separate legal artefacts | Historical PDFs | Closed |
 | D21 | Medical clearance | PAR-Q clearance and Consent clearance are two distinct gates | — | Closed |
 | D22 | Experience in programming | `client-facts` precedence | Profile + Lifestyle | Closed |
 | D23 | Medical conditions in Nutrition | PAR-Q | Nutrition notes only | Closed with fallback |
-| D24 | `pt_clients.occupation` | Lifestyle | Add Client, Interview, PAR-Q, consent snapshot | Closed with fallback |
+| D24 | `pt_clients.occupation` | Client Interview (`pt_client_interviews.occupation_type`) | `pt_clients.occupation`, Lifestyle scoring snapshot, PAR-Q, consent snapshot | Closed with fallback |
 | D25 | Motivation | Goal `motivation_level` | Lifestyle copy | Closed with fallback |
 
 No D-row required a schema change in this phase. Every "fallback" row keeps
@@ -101,7 +101,7 @@ each assessment type:
 | PAR-Q / consent | `pt-os/parq.routes.js` | `/api/pt-os/parq/forms` |
 | Lifestyle | `progress/assessments.repo.js` | `/api/progress/lifestyle-assessments` |
 | Nutrition | `progress/assessments.repo.js` | `/api/progress/nutrition-assessments` |
-| Interview | `pt-os/pt-os.routes.js` | `/api/pt-os/clients/:id/interview` |
+| Interview | `pt-os/client-journey.routes.js` | `/api/pt-os/clients/:id/interviews` |
 | Mobility | `pt-os/pt-os.routes.js` | `/api/pt-os/clients/:id/mobility` |
 | Strength | `progress` strength routes | `/api/progress/strength-tracking` |
 
@@ -462,3 +462,69 @@ conflicts and 432 legacy-only facts (all-organization run), and the seven
 ownerless columns are undecided.
 
 Both verdicts are evidence-driven and will change only when the evidence does.
+
+---
+
+## 19. Post-closure addendum (2026-12-25)
+
+This addendum records later verified changes; it does not rewrite the dated
+2026-11-03 evidence above. The approved target ownership map was implemented
+in the local working trees with no production change and no destructive
+migration: D8/D24 occupation is owned by the Client Interview
+(`pt_client_interviews.occupation_type`), with Lifestyle persisting only the
+scoring snapshot and Add Client/PAR-Q refusing writes; D15 meal regularity is
+Interview-owned with Lifestyle/Nutrition writes refused; D17 `client-facts`
+training days read Interview `lifestyle_training_days` first then
+`pt_clients.sessions_per_week` (preferred weekdays suppressed on count
+mismatch); D18 Mobility `sit_reach_cm` writes are refused (null clear allowed);
+Posture legacy `coach_notes` writes are retired with read fallback; Goal
+motivation/barrier/starting values are create-only snapshots (PATCH 422
+`FIELD_MOVED`); PAR-Q habit keys warn and filter, and Nutrition retired fields
+are refused with 422 `FIELD_MOVED`. The §3 D8/D24 rows were updated to match.
+
+Ownership guard re-run on 2026-12-25: **431 files scanned, 26 registered
+dependencies, PASS** (12 legacy reads, 4 deliberate legacy writes, 10 bounded
+AI direct reads). Local real-DB verification on a disposable PostgreSQL 17
+container: migration 262 applied via `src/db/migrate.js` and re-applied twice
+via `psql` (exit 0); the six ownership/intake/AI real-DB suites passed
+(6 suites / 73 tests, `TZ=UTC`), and `productionShape.phase4` passed 22/22.
+`rls.isolation` passed 25/26; its one failure names the pre-existing untracked
+`315_dual_ai_engine.sql` tables not yet declared platform in
+`src/architecture/domains.js` (outside this task).
+
+Migration `262_client_interview_occupation_sports_readiness.sql` is restored
+verbatim from `569b72e` (revert `665adcd`) via backend PR #434
+(`fix/restore-migration-262`, commit `d6c4fe2`, merged as `07a47d2` on
+2026-12-24T22:22:31Z) in a clean
+worktree from `origin/main` `b59101a`; the original dirty working trees were
+untouched. Post-merge main CI run `51677629651` failed only a parallel-suite
+race in `ptLedger.realDb.integration.test.js` (unrelated to this one-file
+migration diff); fix PR #435 (`fix/pt-ledger-reconciliation-race`, commit
+`fe3a4d9`, merged as `9f94155` on 2026-12-24T22:34:09Z) is merged. Main CI
+run `51679195514` passed and Deploy Backend run `51679569576` succeeded;
+production `/api/health` at 2026-12-24T22:39:17Z serves
+`9f9415594e44448b55b6ab22d42a43a1f61670fb` (`builtAt 2026-12-24T22:37:19Z`,
+db/redis connected); migration 262 was already applied, so the deploy was a
+no-op for it. Production migration state
+was checked read-only on 2026-12-25 (metadata only): `_migrations` id 287 holds
+`262_client_interview_occupation_sports_readiness.sql` applied
+`2026-11-04 18:41:29Z`, and `pt_client_interviews` has nullable
+`occupation_type text`, `sports_participation text`, `programme_readiness
+smallint` plus all three named CHECK constraints. The runner skips an applied
+filename, so a production deploy is a no-op for this migration; no staging host
+exists (`origin/staging`, Supabase branches and local `mps-staging-restore` all
+absent). PR #434 restores the file for fresh installs (merged; see PR #435
+for the unrelated main CI test-race fix).
+
+**Rollout / rollback:** deployed via main merge of `9f94155` (Deploy Backend
+run `51679569576` success; `/api/health` 2026-12-24T22:39:17Z serves
+`9f9415594e44448b55b6ab22d42a43a1f61670fb`, built `2026-12-24T22:37:19Z`,
+db/redis connected). The deploy workflow takes its pre-migrate backup and
+`migrate.js` skipped 262 on production because it was already applied.
+Rollback of code uses the rollback workflow to the previous SHA; the additive
+nullable columns remain in
+place and older code ignores them, so no down migration is needed. For any
+data/schema restore use the pre-migrate/nightly dump and
+`../DISASTER-RECOVERY.md`. Verdicts: code PASS, local real-DB PASS, production
+schema for 262 present; production runtime/UI evidence remains BLOCKED, schema
+removal NO-GO.
