@@ -469,8 +469,9 @@ Both verdicts are evidence-driven and will change only when the evidence does.
 
 This addendum records later verified changes; it does not rewrite the dated
 2026-11-03 evidence above. The approved target ownership map was implemented
-in the local working trees with no production change and no destructive
-migration: D8/D24 occupation is owned by the Client Interview
+and ported to clean branches based on `origin/main` (backend PR #436 open,
+unmerged) with no production change and no destructive migration: D8/D24
+occupation is owned by the Client Interview
 (`pt_client_interviews.occupation_type`), with Lifestyle persisting only the
 scoring snapshot and Add Client/PAR-Q refusing writes; D15 meal regularity is
 Interview-owned with Lifestyle/Nutrition writes refused; D17 `client-facts`
@@ -527,4 +528,6 @@ place and older code ignores them, so no down migration is needed. For any
 data/schema restore use the pre-migrate/nightly dump and
 `../DISASTER-RECOVERY.md`. Verdicts: code PASS, local real-DB PASS, production
 schema for 262 present; production runtime/UI evidence remains BLOCKED, schema
-removal NO-GO.
+removal NO-GO. The ported ownership implementation is open in backend PR #436
+(`feat/client-assessment-ownership`, commit `859b2b3`; frontend PR #643) and
+remains unmerged with no deploy.

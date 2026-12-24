@@ -5,7 +5,7 @@
 | Date | 2026-11-03 |
 | Purpose | Complete field inventory with current location, input, mandatory status, validation, target owner, and migration impact. |
 | Rule | One data point = one owner = one source of truth. Snapshots are evidence, not competing live values. |
-| Status | Ownership target implemented and ported to clean branches based on `origin/main` (2026-12-25, uncommitted; commit/push/PR pending approval), with Phases 0–3 enforced and Phase 4 verified only against a synthetic production-shaped fixture. No destructive schema change has been made; migration 262 adds three nullable Interview columns, and production already has those columns/constraints from its 2026-11-04 apply (read-only verified 2026-12-25). Production runtime/UI evidence remains BLOCKED. See §16, §17, §19 and `../implementation/PHASE4-PRODUCTION-INTEGRITY-REPORT.md`. |
+| Status | Ownership target implemented and ported to clean branches based on `origin/main` (2026-12-25; backend PR #436 open, unmerged), with Phases 0–3 enforced and Phase 4 verified only against a synthetic production-shaped fixture. No destructive schema change has been made; migration 262 adds three nullable Interview columns, and production already has those columns/constraints from its 2026-11-04 apply (read-only verified 2026-12-25). Production runtime/UI evidence remains BLOCKED. See §16, §17, §19 and `../implementation/PHASE4-PRODUCTION-INTEGRITY-REPORT.md`. |
 
 ## Legend
 
@@ -880,7 +880,7 @@ The member self-service audit gap is closed: `PATCH /api/me/profile` now logs
 `client.contact.update` (only when a field actually changed) and
 `POST`/`DELETE /api/me/photo` log `client.photo.update`.
 
-**Post-closure ownership implementation (2026-12-25, local working trees).**
+**Post-closure ownership implementation (2026-12-25, clean branch; backend PR #436 open, unmerged).**
 The approved target ownership map was implemented without destructive schema
 changes: D8/D24 occupation belongs to the Client Interview (Lifestyle keeps
 only the scoring snapshot; Add Client and PAR-Q stop writing), D15 meal
@@ -890,8 +890,9 @@ training days read Interview first then enrolment with the preferred-weekday
 count guard, Goal motivation/barrier/starting values are create-only snapshots
 (PATCH refuses them with 422 `FIELD_MOVED`), and PAR-Q/Nutrition/Lifestyle
 retired writes warn and filter or reject per the tables above. Ownership guard
-re-run: 427 files, 26 registered, PASS. Real-DB integration suites remain
-BLOCKED locally without a test database; no production change was made.
+re-run: 431 files, 26 registered, PASS. Real-DB integration suites passed on a
+throwaway PostgreSQL 17 container (6 suites / 73 tests with `TZ=UTC`); no
+production change was made.
 
 Verdicts remain **code PASS, production BLOCKED, schema removal NO-GO**. The
 blockers are unchanged and are not fixture-fixable: no production evidence,
