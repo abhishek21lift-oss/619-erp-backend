@@ -6,7 +6,6 @@ const { validate } = require('../../middleware/validate');
 const { z } = require('../../lib/validation');
 const { tenantScope, orgIdOf, orgWhere } = require('../../lib/tenant-db');
 const { clientInOrg } = require('../../lib/orgGuard');
-const { checkTrainingEligibility } = require('../../lib/screeningGate');
 const scoring = require('./fitness-scoring');
 const flexibilityProtocol = require('./flexibility-protocol');
 const goalScoring = require('./goal-scoring');
@@ -534,16 +533,8 @@ function computeAssessment(b, age, gender, opts = {}) {
 router.post('/assessments', auth, requireTrainer, validate(assessmentCreateSchema), wrap(async (req, res) => {
   const b = req.body;
   if (!await clientInOrg(req, b.client_id)) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
-  // Fitness testing includes maximal efforts — a 1RM, a step test, endurance
-  // to failure — so the same medical stop that guards assigning a workout
-  // guards recording one of these. Missing paperwork is only a warning here
-  // too, returned as screening_warnings — except for a NEW client (no PT term
-  // yet), whose screening must be complete before they are tested. Testing
-  // comes before enrolment in the intake journey, so status is not checked.
-  const { blocked, warnings: screeningWarnings } = await checkTrainingEligibility(
-    req, b.client_id, { requireActive: false, action: 'fitness_test' });
-  if (blocked) return res.status(blocked.status).json(blocked.body);
-
+  // Fitness testing is an assessment, not a training start: it is not gated
+  // by enrolment, Informed Consent, PAR-Q, interview or any other module.
   const { age, gender, athlete, beginner } = await demographics(req, b.client_id, b);
   const result = computeAssessment(b, age, gender, { userId: req.user.id, athlete, beginner });
   if (result.error) return res.status(result.error.status).json({ error: { code: result.error.code, message: result.error.message } });
@@ -583,7 +574,7 @@ router.post('/assessments', auth, requireTrainer, validate(assessmentCreateSchem
   }
   res.status(201).json({
     data: { ...row, bp_unsafe: result.bpUnsafe, vitals_safety: result.vitalsSafety, body_fat_category: result.bodyFatCategory },
-    screening_warnings: result.strengthWarning ? [...screeningWarnings, result.strengthWarning] : screeningWarnings,
+    screening_warnings: result.strengthWarning ? [result.strengthWarning] : [],
     retest,
     ...(retestError ? { retest_error: retestError } : {}),
   });

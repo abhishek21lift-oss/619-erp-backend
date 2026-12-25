@@ -195,14 +195,6 @@ describe('a provisionally enrolled client is pending until screening completes',
     expect(blocked.body.code).toBe('PARQ_BLOCKED');
   });
 
-  test('a pending client with a term cannot be fitness-tested either', async () => {
-    mockClient = { id: 'c1', status: 'pending', has_pt_term: true, ended: false };
-    mockParq = cleanParq;
-    const { blocked } = await checkTrainingEligibility(req, 'c1', { requireActive: false, action: 'fitness_test' });
-    expect(blocked.status).toBe(409);
-    expect(blocked.body.code).toBe('CLIENT_PENDING_ACTIVATION');
-  });
-
   test('maybeActivateClient activates a provisionally enrolled, fully screened client', async () => {
     mockClient = { id: 'c1', status: 'pending', has_pt_term: true, ended: false };
     mockParq = cleanParq;
