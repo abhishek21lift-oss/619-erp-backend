@@ -5,12 +5,11 @@
 //     superhuman weights, and no 1RM estimated from a rep count nobody sent;
 //   – a direct 1RM is the weight lifted, once;
 //   – an assessment link must be one of this studio's assessments;
-//   – fitness testing (maximal efforts) is refused while screening blocks.
+//   – fitness testing is not gated by enrolment, consent, PAR-Q or any module.
 'use strict';
 
 const ORG_A = '11111111-1111-1111-1111-111111111111';
 
-let mockBlocked = null;
 let mockAssessmentOwned = true;
 let mockExistingLog = null;
 let mockClient = null;
@@ -48,9 +47,6 @@ jest.mock('../db/pool', () => ({
   connect: jest.fn(async () => mockTx()),
 }));
 jest.mock('../lib/orgGuard', () => ({ clientInOrg: jest.fn(async () => true) }));
-jest.mock('../lib/screeningGate', () => ({
-  checkTrainingEligibility: jest.fn(async () => ({ blocked: mockBlocked, warnings: [] })),
-}));
 jest.mock('../lib/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 jest.mock('../middleware/auth', () => ({
   auth: (req, _res, next) => { req.user = { id: 'u1', role: 'trainer', organization_id: ORG_A }; next(); },
@@ -80,7 +76,7 @@ const lift = (extra) => ({ client_id: 'c1', exercise_name: 'Squat', weight_kg: 1
 // passed or is today), so the K11 age band is deterministic in CI.
 const dobForAge = (age) => `${new Date().getFullYear() - age}-01-01`;
 
-beforeEach(() => { mockBlocked = null; mockAssessmentOwned = true; mockExistingLog = null; mockClient = null; mockQueries.length = 0; });
+beforeEach(() => { mockAssessmentOwned = true; mockExistingLog = null; mockClient = null; mockQueries.length = 0; });
 
 describe('POST /progress/strength-logs', () => {
   test.each([
@@ -125,12 +121,11 @@ describe('POST /progress/strength-logs', () => {
 });
 
 describe('POST /progress/assessments', () => {
-  test('is refused while screening blocks the client', async () => {
-    mockBlocked = { status: 403, body: { error: 'blocked', code: 'PARQ_BLOCKED' } };
+  test('saves for an unenrolled client with no consent, PAR-Q or interview on file', async () => {
     const res = await request(app()).post('/api/progress/assessments').send({ client_id: 'c1' });
-    expect(res.status).toBe(403);
-    expect(res.body.code).toBe('PARQ_BLOCKED');
-    expect(mockQueries.some((q) => /INSERT INTO pt_assessments/i.test(q.sql))).toBe(false);
+    expect(res.status).toBe(201);
+    expect(mockQueries.some((q) => /INSERT INTO pt_assessments/i.test(q.sql))).toBe(true);
+    expect(mockQueries.some((q) => /pt_parq_forms|pt_informed_consents|pt_client_interviews/i.test(q.sql))).toBe(false);
   });
 });
 

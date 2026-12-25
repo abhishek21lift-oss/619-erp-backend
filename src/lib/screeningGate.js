@@ -1,9 +1,8 @@
 // src/lib/screeningGate.js
 // Shared PAR-Q + Informed Consent safety gate, used by workout plan
 // assignment (src/routes/workouts.js POST /assign), Workout Log session
-// creation (src/modules/pt-os/workout-log.routes.js), fitness testing
-// (src/modules/progress/progress.routes.js POST /assessments) and the member
-// app's own workout log.
+// creation (src/modules/pt-os/workout-log.routes.js) and the member app's own
+// workout log. Fitness testing (POST /progress/assessments) is not gated.
 // Always a live SELECT against the source-of-truth tables — never a
 // cached/trusted client-submitted flag.
 //
@@ -221,10 +220,10 @@ async function isTrainingBlocked(clientId) {
 //
 // Strict screening for NEW clients. A client who has never had a PT term must
 // have a COMPLETED Informed Consent and a SUBMITTED, fully answered PAR-Q
-// before anything that starts their training: enrolment and fitness testing
-// (403 SCREENING_REQUIRED, with what is missing). Clients already enrolled or
-// renewed keep the warn-only behaviour above — the studio decided not to lock
-// out people who are training today (Phase 2, 2026-10-02).
+// before starting their training (403 SCREENING_REQUIRED, with what is
+// missing). Clients already enrolled or renewed keep the warn-only behaviour
+// above — the studio decided not to lock out people who are training today
+// (Phase 2, 2026-10-02).
 //
 // Plan assignment (and accepting a generated plan) is the one exception: with
 // `allowUnenrolled`, a pending client who never enrolled — or is provisionally
@@ -287,15 +286,13 @@ function missingScreening(parq, consent) {
  * @param {object} req       for the org and the audit row
  * @param {string} clientId
  * @param {object} [opts]
- * @param {boolean} [opts.requireActive=true]  false for fitness testing, which
- *        happens BEFORE enrolment in the intake journey
  * @param {boolean} [opts.allowUnenrolled=false]  plan assignment: a client who
  *        never enrolled (or is still provisionally pending) may take a plan
  *        before the term is active. Screening is still strict.
  * @param {string} [opts.action]  audit label
  * @returns {Promise<{ blocked: null | { status, body }, warnings: string[], facts: object|null }>}
  */
-async function checkTrainingEligibility(req, clientId, { requireActive = true, action = 'training', allowUnenrolled = false } = {}) {
+async function checkTrainingEligibility(req, clientId, { action = 'training', allowUnenrolled = false } = {}) {
   const facts = await loadClientFacts(require('./tenant-db').orgIdOf(req), clientId);
   if (!facts) {
     return { blocked: { status: 404, body: { error: 'Client not found', code: 'NOT_FOUND' } }, warnings: [], facts: null };
@@ -304,27 +301,20 @@ async function checkTrainingEligibility(req, clientId, { requireActive = true, a
   // A provisional enrolment still owes its screening. Defer that 409 until
   // after the screening gate, so a medical hard stop names the real reason.
   let pendingActivation = false;
-  if (requireActive) {
-    const code = statusBlock(facts);
-    if (code === 'CLIENT_PENDING_ACTIVATION') {
-      // Plan assignment may proceed before activation, with complete screening.
-      pendingActivation = !allowUnenrolled;
-    } else if (code === 'CLIENT_NOT_ENROLLED') {
-      // Only a new, still-pending client may skip the term. A frozen or
-      // inactive record with no term is inconsistent and stays refused.
-      if (!allowUnenrolled || facts.status !== 'pending') {
-        await logActivity(req, 'training.blocked', 'pt_client', clientId, { reason: code.toLowerCase(), action });
-        return { blocked: { status: 409, body: { error: ELIGIBILITY_BLOCKS[code], code } }, warnings: [], facts };
-      }
-    } else if (code) {
+  const code = statusBlock(facts);
+  if (code === 'CLIENT_PENDING_ACTIVATION') {
+    // Plan assignment may proceed before activation, with complete screening.
+    pendingActivation = !allowUnenrolled;
+  } else if (code === 'CLIENT_NOT_ENROLLED') {
+    // Only a new, still-pending client may skip the term. A frozen or
+    // inactive record with no term is inconsistent and stays refused.
+    if (!allowUnenrolled || facts.status !== 'pending') {
       await logActivity(req, 'training.blocked', 'pt_client', clientId, { reason: code.toLowerCase(), action });
       return { blocked: { status: 409, body: { error: ELIGIBILITY_BLOCKS[code], code } }, warnings: [], facts };
     }
-  } else if (facts.has_pt_term && facts.status === 'pending') {
-    // Fitness testing runs before enrolment in the old order, so it does not
-    // require an active term. A client who IS enrolled but still pending
-    // activation must not be tested — the screening is not complete.
-    pendingActivation = true;
+  } else if (code) {
+    await logActivity(req, 'training.blocked', 'pt_client', clientId, { reason: code.toLowerCase(), action });
+    return { blocked: { status: 409, body: { error: ELIGIBILITY_BLOCKS[code], code } }, warnings: [], facts };
   }
 
   // Strict screening for a client who has never been enrolled, and for a
