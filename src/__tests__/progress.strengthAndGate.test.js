@@ -175,6 +175,16 @@ describe('anthropometric classifications are persisted', () => {
     expect(cols.waist_risk).toBeNull();
     expect(cols.whr_risk).toBeNull();
   });
+
+  test('refuses girth values below the plausible adult floor as likely inches', async () => {
+    const res = await request(app()).post('/api/progress/assessments')
+      .send({ ...body, waist_cm: 40, waist_iliac_cm: 42, hips_cm: 42 });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('ANTHROPOMETRIC_UNIT');
+    expect(res.body.error.message).toMatch(/look like inches/i);
+    expect(res.body.error.message).toMatch(/101\.6 cm/);
+    expect(assessmentCols()).toBeNull();
+  });
 });
 
 describe('K11 strength norms are applied and persisted', () => {
@@ -195,8 +205,9 @@ describe('K11 strength norms are applied and persisted', () => {
     const cols = assessmentCols();
     // 80 kg × 5 reps Epley = 93.3 kg; 93.3 / 80 kg = 1.17. Male 30–39
     // bench is 80th at 1.12 and 90th at 1.24, so this is 80th — the supplied
-    // table places the 80th percentile in Above Average (70–80%).
-    expect(cols.strength_category).toBe('Above Average');
+    // table places the 80th percentile in Well Above Average (90–80%).
+    expect(cols.strength_category).toBe('Well Above Average');
+    // The 100-point framework still scores the 80th percentile in its 6-point bucket.
     expect(cols.strength_score_computed).toBe(6);
     expect(storedStrength().test1).toMatchObject({
       k11_percentile: 80, k11_age_band: '30-39', strength_ratio: 1.17,
@@ -229,7 +240,15 @@ describe('K11 strength norms are applied and persisted', () => {
     expect(res.status).toBe(201);
     expect(res.body.screening_warnings).toEqual([expect.stringMatching(/beginners should not perform an initial maximal 1RM/)]);
     // A warning, not a gate: the row is still written.
-    expect(assessmentCols().strength_category).toBe('Above Average');
+    expect(assessmentCols().strength_category).toBe('Well Above Average');
+  });
+
+  test('a blank experience level gets a 1RM warning without being blocked', async () => {
+    mockClient = { gender: 'Male', dob: dobForAge(30), workout_experience_level: null };
+    const res = await request(app()).post('/api/progress/assessments').send(body);
+    expect(res.status).toBe(201);
+    expect(res.body.screening_warnings).toEqual([expect.stringMatching(/experience level is not recorded/i)]);
+    expect(assessmentCols().strength_category).toBe('Well Above Average');
   });
 
   test('an intermediate client gets no beginner warning', async () => {
