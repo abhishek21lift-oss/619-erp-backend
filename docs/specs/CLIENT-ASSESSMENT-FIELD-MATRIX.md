@@ -5,7 +5,7 @@
 | Date | 2026-11-03 |
 | Purpose | Complete field inventory with current location, input, mandatory status, validation, target owner, and migration impact. |
 | Rule | One data point = one owner = one source of truth. Snapshots are evidence, not competing live values. |
-| Status | Ownership target implemented and ported to clean branches based on `origin/main` (2026-12-25; backend PR #436 open, unmerged), with Phases 0–3 enforced and Phase 4 verified only against a synthetic production-shaped fixture. No destructive schema change has been made; migration 262 adds three nullable Interview columns, and production already has those columns/constraints from its 2026-11-04 apply (read-only verified 2026-12-25). Production runtime/UI evidence remains BLOCKED. See §16, §17, §19 and `../implementation/PHASE4-PRODUCTION-INTEGRITY-REPORT.md`. |
+| Status | Ownership target implemented and merged via backend PR #436 (`c3c75c1c`, 2026-12-24T23:33:16Z) and frontend PR #643 (`fa1f8cd7`, 2026-12-24T23:53:06Z), with Phases 0–3 enforced and Phase 4 verified only against a synthetic production-shaped fixture. No destructive schema change has been made; migration 262 adds three nullable Interview columns, and production already has those columns/constraints from its 2026-11-04 apply (read-only verified 2026-12-25). Production runtime/UI evidence remains BLOCKED. See §16, §17, §19 and `../implementation/PHASE4-PRODUCTION-INTEGRITY-REPORT.md`. |
 
 ## Legend
 
@@ -880,7 +880,7 @@ The member self-service audit gap is closed: `PATCH /api/me/profile` now logs
 `client.contact.update` (only when a field actually changed) and
 `POST`/`DELETE /api/me/photo` log `client.photo.update`.
 
-**Post-closure ownership implementation (2026-12-25, clean branch; backend PR #436 open, unmerged).**
+**Post-closure ownership implementation (2026-12-25; backend PR #436 merged as `c3c75c1c`, frontend PR #643 merged as `fa1f8cd7`).**
 The approved target ownership map was implemented without destructive schema
 changes: D8/D24 occupation belongs to the Client Interview (Lifestyle keeps
 only the scoring snapshot; Add Client and PAR-Q stop writing), D15 meal
