@@ -110,6 +110,10 @@ function num(v, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+// Below any plausible adult waist/iliac/hip measurement in centimetres; values
+// in this range are almost always inches entered without converting.
+const MIN_GIRTH_CM = 50;
+
 
 // A number with a plausible range. Nothing on these forms was range-checked
 // on either side: a stress level of 55 on a 1-10 scale, -3 hours of sleep and
@@ -266,15 +270,20 @@ async function demographics(req, clientId, b) {
     const today = new Date();
     age = today.getFullYear() - dob.getFullYear() - (today < new Date(today.getFullYear(), dob.getMonth(), dob.getDate()) ? 1 : 0);
   }
+  const experienceLevel = c && typeof c.workout_experience_level === 'string'
+    ? c.workout_experience_level.trim() : '';
   return {
     age: age ?? b.age ?? null,
     gender: (c && c.gender) || b.gender || null,
     // The recorded training level is the context that keeps a trained
     // athlete's 40–50 bpm resting rate from being flagged as bradycardia.
-    athlete: (c && c.workout_experience_level) === 'athlete',
+    athlete: experienceLevel === 'athlete',
     // K11's beginner rule reads the same recorded field; it is not inferred
     // from age, body weight or any other measurement.
-    beginner: (c && c.workout_experience_level) === 'beginner',
+    beginner: experienceLevel === 'beginner',
+    // A blank field is not proof the client is trained; the strength warning
+    // still asks the trainer to confirm before a maximal 1RM test.
+    experienceMissing: !experienceLevel,
   };
 }
 
@@ -321,6 +330,15 @@ function computeAssessment(b, age, gender, opts = {}) {
   }
 
   // ── Step 2: Anthropometric ──
+  // A 40 cm adult waist is almost always inches entered in a cm field. Refuse
+  // girths below any plausible adult measurement so the stored risk is not nonsense.
+  const smallGirths = [['waist_cm', 'Waist'], ['waist_iliac_cm', 'Waist (iliac)'], ['hips_cm', 'Hips']]
+    .filter(([key]) => b[key] != null && Number(b[key]) > 0 && Number(b[key]) < MIN_GIRTH_CM)
+    .map(([key, label]) => `${label} ${Number(b[key])} cm (${Math.round(Number(b[key]) * 2.54 * 10) / 10} cm if inches)`);
+  if (smallGirths.length) {
+    return { error: { status: 400, code: 'ANTHROPOMETRIC_UNIT',
+      message: `These girth values look like inches, not cm: ${smallGirths.join(', ')}. Convert to cm (× 2.54) before saving.` } };
+  }
   const bmi = scoring.calcBmi(b.weight, b.height_cm);
   const waistHipRatio = scoring.calcWhr(b.waist_cm, b.hips_cm);
   // Norms only where the recorded sex supports them. Waist risk comes from
@@ -400,11 +418,15 @@ function computeAssessment(b, age, gender, opts = {}) {
   if (sd.test1 != null) sd.test1 = withK11Detail(sd.test1, strengthDetail1);
   if (sd.test2 != null) sd.test2 = withK11Detail(sd.test2, strengthDetail2);
   // K11: beginners should not undergo an initial maximal 1RM test — their
-  // priority is technique. This is a warning, not a new safety gate; existing
-  // vitals/medical stops remain the only blockers.
-  const beginnerStrengthWarning = opts.beginner && (b.strength_exercise || b.strength_exercise_2)
+  // priority is technique. A missing experience level is also flagged: a blank
+  // field cannot be read as "trained". This is a warning, not a new safety
+  // gate; existing vitals/medical stops remain the only blockers.
+  const hasStrengthTest = Boolean(b.strength_exercise || b.strength_exercise_2);
+  const strengthWarning = hasStrengthTest && opts.beginner
     ? 'K11 guidance: beginners should not perform an initial maximal 1RM test — prioritise movement technique. Record a comfortable submaximal set (8–12 reps) in Strength Tracking instead.'
-    : null;
+    : hasStrengthTest && opts.experienceMissing
+      ? 'Workout experience level is not recorded. K11 guidance is that beginners should not perform an initial maximal 1RM test — record the client\'s experience level and confirm a maximal test is appropriate before relying on this result.'
+      : null;
 
   // ── Step 6: Endurance (two tests, combined into one averaged score) ──
   const ed = b.endurance_test_data || {};
@@ -488,7 +510,7 @@ function computeAssessment(b, age, gender, opts = {}) {
   return {
     bpUnsafe: bpCategory === 'Hypertensive Crisis' || bpCategory === 'Hypertension Stage 2',
     vitalsSafety,
-    strengthWarning: beginnerStrengthWarning,
+    strengthWarning,
     lifts,
     bodyFatCategory,
     cols: {
@@ -535,8 +557,8 @@ router.post('/assessments', auth, requireTrainer, validate(assessmentCreateSchem
   if (!await clientInOrg(req, b.client_id)) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Client not found' } });
   // Fitness testing is an assessment, not a training start: it is not gated
   // by enrolment, Informed Consent, PAR-Q, interview or any other module.
-  const { age, gender, athlete, beginner } = await demographics(req, b.client_id, b);
-  const result = computeAssessment(b, age, gender, { userId: req.user.id, athlete, beginner });
+  const { age, gender, athlete, beginner, experienceMissing } = await demographics(req, b.client_id, b);
+  const result = computeAssessment(b, age, gender, { userId: req.user.id, athlete, beginner, experienceMissing });
   if (result.error) return res.status(result.error.status).json({ error: { code: result.error.code, message: result.error.message } });
 
   // The assessor is the studio's trainer profile, from the session. A
@@ -587,7 +609,7 @@ router.patch('/assessments/:id', auth, requireTrainer, validate(assessmentUpdate
   const existing = await assessmentsRepo.findAssessment(req, req.params.id);
   if (!existing) return res.status(404).json({ error: { code: 'NOT_FOUND' } });
   const merged = { ...assessmentAsBody(existing), ...req.body };
-  const { age, gender, athlete, beginner } = await demographics(req, existing.client_id, merged);
+  const { age, gender, athlete, beginner, experienceMissing } = await demographics(req, existing.client_id, merged);
   // The row's stored v3 battery travels beside the merged body: provenance
   // (recorded_at, assessor, override stamp) is write-once, so an edit that
   // does not change the battery round-trips it byte-identically.
@@ -595,6 +617,7 @@ router.patch('/assessments/:id', auth, requireTrainer, validate(assessmentUpdate
     userId: req.user.id,
     athlete,
     beginner,
+    experienceMissing,
     existingFlexibility: asObject(existing.flexibility_test_data),
   });
   if (result.error) return res.status(result.error.status).json({ error: { code: result.error.code, message: result.error.message } });
