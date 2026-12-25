@@ -469,8 +469,11 @@ Both verdicts are evidence-driven and will change only when the evidence does.
 
 This addendum records later verified changes; it does not rewrite the dated
 2026-11-03 evidence above. The approved target ownership map was implemented
-and ported to clean branches based on `origin/main` (backend PR #436 open,
-unmerged) with no production change and no destructive migration: D8/D24
+and merged via backend PR #436 (`feat/client-assessment-ownership`, head
+`90e894c`, merge commit `c3c75c1c328ac913407a41f0414b7a18bc6a3baf` on
+2026-12-24T23:33:16Z) and frontend PR #643 (head `c402bbbc`, merge commit
+`fa1f8cd7d4b1c8e7939a237fcc218013ac46a474` on 2026-12-24T23:53:06Z) with no
+destructive migration: D8/D24
 occupation is owned by the Client Interview
 (`pt_client_interviews.occupation_type`), with Lifestyle persisting only the
 scoring snapshot and Add Client/PAR-Q refusing writes; D15 meal regularity is
@@ -528,6 +531,10 @@ place and older code ignores them, so no down migration is needed. For any
 data/schema restore use the pre-migrate/nightly dump and
 `../DISASTER-RECOVERY.md`. Verdicts: code PASS, local real-DB PASS, production
 schema for 262 present; production runtime/UI evidence remains BLOCKED, schema
-removal NO-GO. The ported ownership implementation is open in backend PR #436
-(`feat/client-assessment-ownership`, commit `859b2b3`; frontend PR #643) and
-remains unmerged with no deploy.
+removal NO-GO. The ported ownership implementation was merged in backend PR #436
+(`feat/client-assessment-ownership`, head `90e894c`, merge `c3c75c1c` on
+2026-12-24T23:33:16Z; frontend PR #643, head `c402bbbc`, merge `fa1f8cd7` on
+2026-12-24T23:53:06Z). PR-head CI passed (backend run `51686350967`; frontend
+run `51688748815`) and merge CI passed (backend run `51687027262`; frontend run
+`51689552875`). The merge-triggered Deploy Backend run `51687404223` succeeded;
+production health after that deploy was not re-verified in this docs update.
