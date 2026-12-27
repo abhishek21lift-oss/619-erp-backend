@@ -102,9 +102,28 @@ describe('update', () => {
       alert_webhook_url: 'configured',
       alert_sms_numbers: 0,
       alert_whatsapp_numbers: 0,
+      auto_approve_registrations: false,
       host_thresholds: expect.any(Object),
     });
     expect(JSON.stringify(payload)).not.toContain('secret');
+  });
+
+  it('toggles registration auto-approval and records it in the audit trail', async () => {
+    pool.query
+      .mockResolvedValueOnce({ rows: [row()] })
+      .mockResolvedValueOnce({ rows: [row({ auto_approve_registrations: true })] });
+    const out = await settings.update({
+      body: { auto_approve_registrations: true }, req,
+    });
+    expect(out.auto_approve_registrations).toBe(true);
+    expect(logActivity.mock.calls[0][4]).toMatchObject({ auto_approve_registrations: true });
+  });
+
+  it('rejects a non-boolean auto-approval value', async () => {
+    pool.query.mockResolvedValueOnce({ rows: [row()] });
+    await expect(settings.update({
+      body: { auto_approve_registrations: 'yes' }, req,
+    })).rejects.toMatchObject({ status: 400, code: 'SETTINGS_INVALID' });
   });
 
   it('clears the webhook with an empty string', async () => {

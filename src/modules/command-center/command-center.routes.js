@@ -203,9 +203,10 @@ router.post('/command-center/approvals/:id/cancel', decide(approvals.cancel));
 /**
  * GET  /api/super-admin/command-center/settings
  * PUT  /api/super-admin/command-center/settings
- * body: { alert_webhook_url?, host_thresholds? }
+ * body: { alert_webhook_url?, alert_sms_numbers?, alert_whatsapp_numbers?,
+ *         auto_approve_registrations?, host_thresholds? }
  *
- * Operator-tunable alert delivery and host thresholds. The webhook URL is a
+ * Operator-tunable alert delivery, registration auto-approval and host thresholds. The webhook URL is a
  * credential: it is returned so the operator can see it is configured, but it
  * is never written to the audit log or a logger.
  */
