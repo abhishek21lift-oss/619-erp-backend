@@ -33,6 +33,8 @@ const FOUNDER_LIMIT = parseInt(process.env.FOUNDER_LIMIT, 10) || 20;
 // refuse.
 const FOUNDER_MIN_TERM_MONTHS = parseInt(process.env.FOUNDER_MIN_TERM_MONTHS, 10) || 12;
 const TRIAL_DAYS = parseInt(process.env.TRIAL_DAYS, 10) || 7;
+// The trial a self-serve ("Start free") registration is granted and advertised.
+const SELF_SERVE_TRIAL_DAYS = parseInt(process.env.SELF_SERVE_TRIAL_DAYS, 10) || 3;
 const DAY_MS = 86400000;
 
 // How close two activations of the same plan have to be before the second is
@@ -869,6 +871,7 @@ async function refundPayment(paymentId, actor) {
 module.exports = {
   FOUNDER_LIMIT,
   TRIAL_DAYS,
+  SELF_SERVE_TRIAL_DAYS,
   computeAccess,
   getPlans,
   getPlan,

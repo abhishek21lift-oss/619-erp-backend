@@ -16,11 +16,8 @@
  */
 
 const {
-  EMAIL_RE, audit, bcrypt, crypto, logger, pool, slugify, uniqueSlug,
+  EMAIL_RE, audit, bcrypt, crypto, logger, pool, slugify, SELF_SERVE_TRIAL_DAYS, uniqueSlug,
 } = require('./shared');
-
-/** The trial the landing page advertises. Deliberately not the 7-day TRIAL_DAYS. */
-const SELF_SERVE_TRIAL_DAYS = parseInt(process.env.SELF_SERVE_TRIAL_DAYS, 10) || 3;
 
 /** Indian mobiles, entered by hand in every format under the sun. */
 function normaliseMobile(raw) {
