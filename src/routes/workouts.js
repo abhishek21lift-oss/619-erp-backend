@@ -1118,30 +1118,35 @@ router.post('/plans/:id/versions/:versionId/restore', auth, requireTrainer, asyn
 
 // POST /api/workouts/plans/:id/exercises — append one exercise to a day
 router.post('/plans/:id/exercises', auth, requireTrainer, async (req, res, next) => {
+  const ex = req.body;
+  if (!ex.exercise_id) return res.status(400).json({ error: 'exercise_id required' });
+  const configErrors = cardioConfigErrors(ex.config);
+  if (configErrors) {
+    return res.status(400).json({ error: 'Invalid cardio prescription', details: configErrors });
+  }
+  const day = num(ex.day_of_week, 1);
+  // Adding to a computed week has to write that week out first. Otherwise
+  // the row lands in week 1 and appears in every week — the trainer adds a
+  // movement to week 6 and finds it in week 1's Monday.
+  const week = weekParam(ex.week_number ?? req.query.week);
+
   const client = await pool.connect();
   try {
+    // BEGIN first: pool.connect() scopes app.org_id to the transaction, so
+    // plan and exercise reads before this see no rows under app_tenant.
+    await client.query('BEGIN');
     const plan = await loadEditablePlan(req, req.params.id, client);
-    if (!plan) return res.status(404).json({ error: 'Workout plan not found' });
-
-    const ex = req.body;
-    if (!ex.exercise_id) return res.status(400).json({ error: 'exercise_id required' });
+    if (!plan) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Workout plan not found' });
+    }
     // The id is client-supplied: it must name an exercise this studio can see,
     // not merely one that exists. Archived and other tenants' rows are both a
     // 404 here, because neither is programable by this caller.
     if (!(await findVisibleExercise(ex.exercise_id, orgIdOf(req), client))) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Exercise not found' });
     }
-    const configErrors = cardioConfigErrors(ex.config);
-    if (configErrors) {
-      return res.status(400).json({ error: 'Invalid cardio prescription', details: configErrors });
-    }
-    const day = num(ex.day_of_week, 1);
-    // Adding to a computed week has to write that week out first. Otherwise
-    // the row lands in week 1 and appears in every week — the trainer adds a
-    // movement to week 6 and finds it in week 1's Monday.
-    const week = weekParam(ex.week_number ?? req.query.week);
-
-    await client.query('BEGIN');
     await lockPlan(client, req.params.id);
     await materialiseWeek(client, req.params.id, plan, day, week);
 
@@ -1162,16 +1167,17 @@ router.post('/plans/:id/exercises', auth, requireTrainer, async (req, res, next)
        num(ex.sets, 3), num(ex.reps, 12), num(ex.rest_seconds, 60), ex.notes || null,
        ...exerciseParams(ex), week]
     );
-    await client.query('COMMIT');
 
     // Re-read through the same projection every other endpoint uses, so the
     // card the UI renders from this response is identical to the one it would
-    // get from a reload.
+    // get from a reload. Read before COMMIT: after it the transaction-local
+    // app.org_id is gone and RLS would hide the row again.
     const { rows: full } = await client.query(
       `SELECT ${EXERCISE_SELECT} FROM workout_exercises we
          LEFT JOIN exercises e ON e.id = we.exercise_id WHERE we.id = $1`,
       [rows[0].id]
     );
+    await client.query('COMMIT');
     res.status(201).json({ message: 'Exercise added', exercise: full[0] });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -1295,17 +1301,19 @@ router.patch('/plans/:id/exercises/:rowId', auth, requireTrainer, async (req, re
 
 // DELETE /api/workouts/plans/:id/exercises/:rowId
 router.delete('/plans/:id/exercises/:rowId', auth, requireTrainer, async (req, res, next) => {
+  // Removing a movement from week 6 removes it from week 6 onwards, not from
+  // the whole programme. So the week is written out first and the deletion
+  // happens there; weeks 1-5 keep the exercise.
+  const week = weekParam(req.query.week ?? req.body?.week_number);
+
   const client = await pool.connect();
   try {
-    const plan = await loadEditablePlan(req, req.params.id, client);
-    if (!plan) return res.status(404).json({ error: 'Workout plan not found' });
-
-    // Removing a movement from week 6 removes it from week 6 onwards, not from
-    // the whole programme. So the week is written out first and the deletion
-    // happens there; weeks 1-5 keep the exercise.
-    const week = weekParam(req.query.week ?? req.body?.week_number);
-
     await client.query('BEGIN');
+    const plan = await loadEditablePlan(req, req.params.id, client);
+    if (!plan) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Workout plan not found' });
+    }
     await lockPlan(client, req.params.id);
 
     let targetId = req.params.rowId;
@@ -1375,23 +1383,25 @@ router.delete('/plans/:id/weeks/:week', auth, requireTrainer, async (req, res, n
 
 // PUT /api/workouts/plans/:id/days/:day/order — reorder one day, ids preserved
 router.put('/plans/:id/days/:day/order', auth, requireTrainer, async (req, res, next) => {
+  const ids = req.body?.exercise_ids;
+  if (!Array.isArray(ids) || !ids.length) {
+    return res.status(400).json({ error: 'exercise_ids array required' });
+  }
+
+  const day = num(req.params.day);
+  if (day === null) return res.status(400).json({ error: 'Invalid day' });
+  // Reordering week 6's Monday reorders week 6 onwards. Weeks 1-5 keep the
+  // order they had, so the week has to be real before anything moves.
+  const week = weekParam(req.query.week ?? req.body?.week_number);
+
   const client = await pool.connect();
   try {
-    const plan = await loadEditablePlan(req, req.params.id, client);
-    if (!plan) return res.status(404).json({ error: 'Workout plan not found' });
-
-    const ids = req.body?.exercise_ids;
-    if (!Array.isArray(ids) || !ids.length) {
-      return res.status(400).json({ error: 'exercise_ids array required' });
-    }
-
-    const day = num(req.params.day);
-    if (day === null) return res.status(400).json({ error: 'Invalid day' });
-    // Reordering week 6's Monday reorders week 6 onwards. Weeks 1-5 keep the
-    // order they had, so the week has to be real before anything moves.
-    const week = weekParam(req.query.week ?? req.body?.week_number);
-
     await client.query('BEGIN');
+    const plan = await loadEditablePlan(req, req.params.id, client);
+    if (!plan) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Workout plan not found' });
+    }
     await lockPlan(client, req.params.id);
     await materialiseWeek(client, req.params.id, plan, day, week);
 

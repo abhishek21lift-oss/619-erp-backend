@@ -283,14 +283,77 @@ describe('granular endpoints — what makes autosave safe', () => {
   it('opens the transaction before loading the plan, so app_tenant can see it', async () => {
     // pool.connect() scopes app.org_id to the transaction. A plan read before
     // BEGIN returns no rows under the RLS-serving role, which surfaced as a
-    // 404 on the builder's autosave.
-    await request(app).patch(`/api/workouts/plans/${PLAN}/exercises/row-9`)
-      .send({ sets: 5 });
+    // 404 on the builder's autosave and its add-exercise screen.
+    const sends = [
+      () => request(app).post(`/api/workouts/plans/${PLAN}/exercises`)
+        .send({ exercise_id: 'ex-1', day_of_week: 1 }),
+      () => request(app).patch(`/api/workouts/plans/${PLAN}/exercises/row-9`)
+        .send({ sets: 5 }),
+      () => request(app).delete(`/api/workouts/plans/${PLAN}/exercises/row-9`),
+      () => request(app).put(`/api/workouts/plans/${PLAN}/days/1/order`)
+        .send({ exercise_ids: ['a', 'b'] }),
+    ];
+
+    for (const send of sends) {
+      pool.query.mockReset();
+      pool.query.mockImplementation(async (sql) => {
+        const s = String(sql).replace(/\s+/g, ' ');
+        if (/SELECT wp\.\* FROM workout_plans wp WHERE wp\.id/.test(s)) {
+          return { rows: [{ id: PLAN, organization_id: ORG_A }] };
+        }
+        if (/SELECT id, name, movement_pattern/.test(s)) {
+          return { rows: [{ id: 'ex-1', name: 'Squat' }] };
+        }
+        if (/SELECT id FROM workout_exercises/.test(s)) {
+          return { rows: [{ id: 'a' }, { id: 'b' }] };
+        }
+        if (/^(BEGIN|COMMIT|ROLLBACK)/.test(s)) return { rows: [] };
+        return { rows: [{ id: 'row-1', day_of_week: 1 }] };
+      });
+
+      const res = await send();
+      expect(res.status).toBeLessThan(300);
+      const calls = sqls();
+      const begin = calls.findIndex((s) => /^BEGIN/.test(s));
+      const load = calls.findIndex((s) => /SELECT wp\.\* FROM workout_plans wp WHERE wp\.id/.test(s));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(load).toBeGreaterThan(begin);
+    }
+  });
+
+  it('reads the exercise choice and added row inside the transaction', async () => {
+    pool.query.mockImplementation(async (sql) => {
+      const s = String(sql).replace(/\s+/g, ' ');
+      if (/SELECT wp\.\* FROM workout_plans wp WHERE wp\.id/.test(s)) {
+        return { rows: [{ id: PLAN, organization_id: ORG_A }] };
+      }
+      if (/SELECT id, name, movement_pattern/.test(s)) {
+        return { rows: [{ id: 'ex-1', name: 'Squat' }] };
+      }
+      if (/^INSERT INTO workout_exercises/.test(s)) return { rows: [{ id: 'new-row' }] };
+      if (/^SELECT we\.id, we\.exercise_id, e\.name/.test(s)) {
+        return { rows: [{ id: 'new-row', exercise_id: 'ex-1', name: 'Squat' }] };
+      }
+      if (/^(BEGIN|COMMIT)/.test(s)) return { rows: [] };
+      return { rows: [{ id: PLAN }] };
+    });
+
+    const res = await request(app).post(`/api/workouts/plans/${PLAN}/exercises`)
+      .send({ exercise_id: 'ex-1', day_of_week: 1 });
+
+    expect(res.status).toBe(201);
+    expect(res.body.exercise.id).toBe('new-row');
     const calls = sqls();
     const begin = calls.findIndex((s) => /^BEGIN/.test(s));
     const load = calls.findIndex((s) => /SELECT wp\.\* FROM workout_plans wp WHERE wp\.id/.test(s));
-    expect(begin).toBeGreaterThanOrEqual(0);
+    const visible = calls.findIndex((s) => /FROM exercises/.test(s));
+    const insert = calls.findIndex((s) => /^INSERT INTO workout_exercises/.test(s));
+    const read = calls.findIndex((s, i) => i > insert && /FROM workout_exercises we/.test(s));
+    const commit = calls.findIndex((s) => /^COMMIT/.test(s));
     expect(load).toBeGreaterThan(begin);
+    expect(visible).toBeGreaterThan(begin);
+    expect(read).toBeGreaterThan(insert);
+    expect(commit).toBeGreaterThan(read);
   });
 
   it('only patches whitelisted columns', async () => {
@@ -325,8 +388,9 @@ describe('granular endpoints — what makes autosave safe', () => {
 
   it('refuses a reorder that does not name exactly the day\'s exercises', async () => {
     pool.query
-      .mockResolvedValueOnce({ rows: [{ id: PLAN }] })                    // loadEditablePlan
       .mockResolvedValueOnce({ rows: [] })                                // BEGIN
+      .mockResolvedValueOnce({ rows: [{ id: PLAN, organization_id: ORG_A }] }) // loadEditablePlan
+      .mockResolvedValueOnce({ rows: [] })                                // lockPlan
       .mockResolvedValueOnce({ rows: [{ id: 'a' }, { id: 'b' }] });       // day owns a, b
     const res = await request(app).put(`/api/workouts/plans/${PLAN}/days/1/order`)
       .send({ exercise_ids: ['a', 'from-another-day'] });
@@ -336,9 +400,10 @@ describe('granular endpoints — what makes autosave safe', () => {
 
   it('reorders in a single statement so no two rows share a slot', async () => {
     pool.query
-      .mockResolvedValueOnce({ rows: [{ id: PLAN }] })
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [{ id: 'a' }, { id: 'b' }] })
+      .mockResolvedValueOnce({ rows: [] })                                // BEGIN
+      .mockResolvedValueOnce({ rows: [{ id: PLAN, organization_id: ORG_A }] }) // loadEditablePlan
+      .mockResolvedValueOnce({ rows: [] })                                // lockPlan
+      .mockResolvedValueOnce({ rows: [{ id: 'a' }, { id: 'b' }] })       // day owns a, b
       .mockResolvedValue({ rows: [] });
     const res = await request(app).put(`/api/workouts/plans/${PLAN}/days/1/order`)
       .send({ exercise_ids: ['b', 'a'] });
