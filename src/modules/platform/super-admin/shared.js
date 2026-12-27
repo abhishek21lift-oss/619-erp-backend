@@ -29,7 +29,7 @@ const {
 } = require('../../../lib/email');
 const { frontendUrl } = require('../../../lib/frontendUrl');
 const { apiUrl } = require('../../../lib/apiUrl');
-const { TRIAL_DAYS } = subscription;
+const { TRIAL_DAYS, SELF_SERVE_TRIAL_DAYS } = subscription;
 
 // Roles a tenant login may hold: the studio's trainer and its members. Never
 // 'super_admin' — that is platform-only and cannot be created, edited, or
@@ -249,6 +249,7 @@ module.exports = {
   ttlMinutes,
   TENANT_ROLES,
   TRIAL_DAYS,
+  SELF_SERVE_TRIAL_DAYS,
   audit,
   bcrypt,
   crypto,

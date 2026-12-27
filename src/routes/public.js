@@ -44,7 +44,7 @@ router.get('/plans', async (req, res, next) => {
         plans: priced,
         founder_slots_remaining: slots,
         founder_limit: subscription.FOUNDER_LIMIT,
-        trial_days: subscription.TRIAL_DAYS,
+        trial_days: subscription.SELF_SERVE_TRIAL_DAYS,
       },
     });
   } catch (err) { next(err); }

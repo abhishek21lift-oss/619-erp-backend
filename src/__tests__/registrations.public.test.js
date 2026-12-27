@@ -12,6 +12,7 @@ jest.mock('../modules/platform/super-admin/shared', () => ({
   audit: jest.fn(),
   slugify: jest.fn(),
   uniqueSlug: jest.fn(),
+  SELF_SERVE_TRIAL_DAYS: 3,
 }));
 
 const request = require('supertest');
