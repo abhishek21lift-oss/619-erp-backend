@@ -1,7 +1,7 @@
 'use strict';
 // Operator-tunable Command Center settings.
 //
-// One platform-only row: the outbound alert webhook and the host thresholds.
+// One platform-only row: alert delivery, registration auto-approval and host thresholds.
 // The cache exists because the host collector runs on the one-second snapshot
 // tick and a settings read on that tick would be one query per second for a
 // value that changes maybe monthly. A PUT refreshes this process immediately;
@@ -59,6 +59,7 @@ function publicSettings(row) {
     alert_webhook_url: row?.alert_webhook_url ?? null,
     alert_sms_numbers: row?.alert_sms_numbers ?? [],
     alert_whatsapp_numbers: row?.alert_whatsapp_numbers ?? [],
+    auto_approve_registrations: row?.auto_approve_registrations === true,
     host_thresholds: mergeHostThresholds(row?.host_thresholds),
     updated_at: row?.updated_at ?? null,
   };
@@ -68,7 +69,7 @@ async function get({ fresh = false } = {}) {
   if (!fresh && cache && Date.now() - cachedAt < TTL_MS) return cache;
   const { rows } = await q(
     `SELECT alert_webhook_url, alert_sms_numbers, alert_whatsapp_numbers,
-            host_thresholds, updated_at
+            auto_approve_registrations, host_thresholds, updated_at
        FROM platform_command_center_settings WHERE id = TRUE`,
   );
   cache = publicSettings(rows[0]);
@@ -165,6 +166,7 @@ async function update({ body = {}, req }) {
     alert_webhook_url: current.alert_webhook_url,
     alert_sms_numbers: current.alert_sms_numbers,
     alert_whatsapp_numbers: current.alert_whatsapp_numbers,
+    auto_approve_registrations: current.auto_approve_registrations,
     host_thresholds: current.host_thresholds,
   };
   let changed = false;
@@ -180,6 +182,13 @@ async function update({ body = {}, req }) {
     next.alert_whatsapp_numbers = validNumbers(body.alert_whatsapp_numbers, 'alert_whatsapp_numbers');
     changed = true;
   }
+  if (Object.prototype.hasOwnProperty.call(body, 'auto_approve_registrations')) {
+    if (typeof body.auto_approve_registrations !== 'boolean') {
+      throw invalid('auto_approve_registrations must be true or false');
+    }
+    next.auto_approve_registrations = body.auto_approve_registrations;
+    changed = true;
+  }
   if (Object.prototype.hasOwnProperty.call(body, 'host_thresholds')) {
     next.host_thresholds = validThresholds(body.host_thresholds);
     changed = true;
@@ -189,21 +198,23 @@ async function update({ body = {}, req }) {
   const { rows } = await q(
     `INSERT INTO platform_command_center_settings
        (id, alert_webhook_url, alert_sms_numbers, alert_whatsapp_numbers,
-        host_thresholds, updated_by, updated_at)
-     VALUES (TRUE, $1, $2, $3, $4, $5, now())
+        auto_approve_registrations, host_thresholds, updated_by, updated_at)
+     VALUES (TRUE, $1, $2, $3, $4, $5, $6, now())
      ON CONFLICT (id) DO UPDATE
        SET alert_webhook_url = EXCLUDED.alert_webhook_url,
            alert_sms_numbers = EXCLUDED.alert_sms_numbers,
            alert_whatsapp_numbers = EXCLUDED.alert_whatsapp_numbers,
+           auto_approve_registrations = EXCLUDED.auto_approve_registrations,
            host_thresholds = EXCLUDED.host_thresholds,
            updated_by = EXCLUDED.updated_by,
            updated_at = now()
      RETURNING alert_webhook_url, alert_sms_numbers, alert_whatsapp_numbers,
-               host_thresholds, updated_at`,
+               auto_approve_registrations, host_thresholds, updated_at`,
     [
       next.alert_webhook_url,
       next.alert_sms_numbers,
       next.alert_whatsapp_numbers,
+      next.auto_approve_registrations,
       JSON.stringify(next.host_thresholds),
       req?.user?.id ?? null,
     ],
@@ -217,6 +228,7 @@ async function update({ body = {}, req }) {
     alert_webhook_url: cache.alert_webhook_url ? 'configured' : null,
     alert_sms_numbers: cache.alert_sms_numbers.length,
     alert_whatsapp_numbers: cache.alert_whatsapp_numbers.length,
+    auto_approve_registrations: cache.auto_approve_registrations,
     host_thresholds: cache.host_thresholds,
   });
 

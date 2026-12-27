@@ -10,14 +10,17 @@
  *
  * An application is not an organisation — it is somebody asking for one, and
  * it has to survive being rejected. So it lands in `studio_registrations` and
- * nothing is provisioned until a human approves it. Approval then walks the
- * same path the Command Centre's own "create studio" already uses: an
- * organisation, a trainer, and an admin user, in one transaction.
+ * nothing is provisioned until approval: usually a human in the Command
+ * Centre, or immediately when the operator has switched on auto-approval.
+ * Approval then walks the same path the Command Centre's own "create studio"
+ * already uses: an organisation, a trainer, and an admin user, in one
+ * transaction.
  */
 
 const {
   EMAIL_RE, audit, bcrypt, crypto, logger, pool, slugify, SELF_SERVE_TRIAL_DAYS, uniqueSlug,
 } = require('./shared');
+const settings = require('../../command-center/settings.service');
 
 /** Indian mobiles, entered by hand in every format under the sun. */
 function normaliseMobile(raw) {
@@ -63,6 +66,17 @@ const PUBLIC_COLUMNS = `
   created_at, updated_at
 `;
 
+/** Read the toggle fresh so switching it off stops auto-approval on every process. */
+async function autoApproveEnabled() {
+  try {
+    const current = await settings.get({ fresh: true });
+    return current.auto_approve_registrations === true;
+  } catch (err) {
+    logger.warn({ err: err.message }, 'registration_auto_approve_setting_read_failed');
+    return false;
+  }
+}
+
 /* ── Public ──────────────────────────────────────────────────────────── */
 
 /**
@@ -73,9 +87,9 @@ const PUBLIC_COLUMNS = `
  * logged for the operator and reported to the applicant the same way a genuine
  * new application is.
  */
-// This endpoint writes an application row only. It must never read role,
-// account_type, or user_role from req.body; approval is the only path that
-// creates an organisation, trainer, or user.
+// The applicant never chooses their role: this handler must never read role,
+// account_type, or user_role from req.body. A user account is created only
+// inside approveApplication(), with the role fixed there.
 async function create(req, res, next) {
   try {
     const { error, value } = validate(req.body || {});
@@ -108,8 +122,31 @@ async function create(req, res, next) {
       [value.full_name, value.business_name, value.mobile, value.email, password_hash]
     );
 
-    logger.info({ id: rows[0].id, email: value.email }, 'registration_received');
-    res.status(201).json({ data: rows[0] });
+    const registration = rows[0];
+    let payload = registration;
+    if (await autoApproveEnabled()) {
+      try {
+        const approved = await approveApplication({
+          id: registration.id,
+          req,
+          note: 'Auto-approved on registration',
+          actorName: 'Auto-approval',
+          autoApproved: true,
+        });
+        payload = {
+          ...registration,
+          status: 'approved',
+          organization_id: approved.organization_id,
+        };
+        logger.info({ id: registration.id, email: value.email }, 'registration_auto_approved');
+      } catch (approveErr) {
+        // Keep the application pending in the queue rather than losing a signup.
+        logger.warn({ err: approveErr.message, id: registration.id }, 'registration_auto_approve_failed');
+      }
+    }
+
+    logger.info({ id: registration.id, email: value.email }, 'registration_received');
+    res.status(201).json({ data: payload });
   } catch (err) {
     // A race on the partial unique index means a second application landed
     // first. That is still "pending" from the applicant's point of view.
@@ -143,31 +180,34 @@ async function list(req, res, next) {
   } catch (err) { next(err); }
 }
 
+function approvalError(status, code, message) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  return err;
+}
+
 /**
- * POST /api/super-admin/registrations/:id/approve
- *
  * Creates the studio and lets the applicant in with the password they already
  * chose. The whole thing is one transaction: a half-approved application is an
- * account nobody can log into and nobody can see is broken.
+ * account nobody can log into and nobody can see is broken. Used by the manual
+ * approve route and by the auto-approve toggle.
  */
-async function approveHandler(req, res, next) {
+async function approveApplication({ id, req, note = '', actorName, autoApproved = false }) {
   const client = await pool.connect();
+  let inTransaction = false;
   try {
     const { rows: appRows } = await client.query(
       'SELECT * FROM studio_registrations WHERE id = $1',
-      [req.params.id]
+      [id]
     );
     const app = appRows[0];
-    if (!app) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Application not found' } });
+    if (!app) throw approvalError(404, 'NOT_FOUND', 'Application not found');
     if (app.status !== 'pending') {
-      return res.status(409).json({
-        error: { code: 'ALREADY_REVIEWED', message: `This application was already ${app.status}.` },
-      });
+      throw approvalError(409, 'ALREADY_REVIEWED', `This application was already ${app.status}.`);
     }
     if (!app.password_hash) {
-      return res.status(409).json({
-        error: { code: 'NO_CREDENTIAL', message: 'This application has no stored credential and cannot be approved.' },
-      });
+      throw approvalError(409, 'NO_CREDENTIAL', 'This application has no stored credential and cannot be approved.');
     }
 
     const { rows: clash } = await client.query(
@@ -175,12 +215,11 @@ async function approveHandler(req, res, next) {
       [app.email]
     );
     if (clash.length) {
-      return res.status(409).json({
-        error: { code: 'EMAIL_TAKEN', message: 'A user with that email already exists.' },
-      });
+      throw approvalError(409, 'EMAIL_TAKEN', 'A user with that email already exists.');
     }
 
     await client.query('BEGIN');
+    inTransaction = true;
 
     const slug = await uniqueSlug(slugify(app.business_name), client);
     // The trial runs from THIS moment, not from when they applied — an
@@ -198,7 +237,7 @@ async function approveHandler(req, res, next) {
       `INSERT INTO subscription_events (organization_id, event, data, actor_id, actor_name)
        VALUES ($1,'trial_started',$2,$3,$4)`,
       [org.id, JSON.stringify({ days: SELF_SERVE_TRIAL_DAYS, source: 'self_serve_registration' }),
-       req.user?.id || null, req.user?.name || null]
+       req.user?.id || null, req.user?.name || actorName || null]
     );
 
     const { rows: trainerRows } = await client.query(
@@ -223,15 +262,18 @@ async function approveHandler(req, res, next) {
           SET status = 'approved', organization_id = $2, password_hash = NULL,
               reviewed_at = now(), reviewed_by = $3, review_note = $4, updated_at = now()
         WHERE id = $1`,
-      [app.id, org.id, req.user?.name || req.user?.email || 'Command Centre',
-       String(req.body?.note || '').slice(0, 500) || null]
+      [app.id, org.id, actorName || req.user?.name || req.user?.email || 'Command Centre',
+       String(note || '').slice(0, 500) || null]
     );
 
     await client.query('COMMIT');
+    inTransaction = false;
 
-    await audit(req, 'registration_approved', 'studio_registration', app.id, {
-      organization_id: org.id, email: app.email,
-    }).catch(() => {});
+    await audit(req, autoApproved ? 'registration_auto_approved' : 'registration_approved',
+      'studio_registration', app.id, {
+        organization_id: org.id, email: app.email,
+        ...(autoApproved ? { auto_approved: true } : {}),
+      }).catch(() => {});
 
     // Best-effort: a mail failure must not undo an approval that already
     // committed. The applicant can log in either way.
@@ -247,12 +289,28 @@ async function approveHandler(req, res, next) {
       logger.warn({ err: mailErr.message, id: app.id }, 'registration_welcome_email_failed');
     }
 
-    res.json({ data: { id: app.id, status: 'approved', organization_id: org.id } });
+    return { id: app.id, status: 'approved', organization_id: org.id };
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    next(err);
+    if (inTransaction) await client.query('ROLLBACK').catch(() => {});
+    throw err;
   } finally {
     client.release();
+  }
+}
+
+/** POST /api/super-admin/registrations/:id/approve */
+async function approveHandler(req, res, next) {
+  try {
+    const data = await approveApplication({
+      id: req.params.id,
+      req,
+      note: req.body?.note,
+      actorName: req.user?.name || req.user?.email || 'Command Centre',
+    });
+    res.json({ data });
+  } catch (err) {
+    if (!err.status) return next(err);
+    res.status(err.status).json({ error: { code: err.code, message: err.message } });
   }
 }
 
