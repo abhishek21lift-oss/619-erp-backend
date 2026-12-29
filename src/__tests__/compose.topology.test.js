@@ -162,6 +162,38 @@ describe('the WhatsApp gateway wiring', () => {
   });
 });
 
+describe('the OpenCode engine wiring', () => {
+  const { raw } = readCompose();
+  const OPENCODE_VARS = [
+    'AI_OPENCODE_TIMEOUT_MS',
+    'AI_OPENCODE_MAX_FALLBACKS',
+    'AI_OPENCODE_CATALOG_TIMEOUT_MS',
+    'AI_OPENCODE_START_TIMEOUT_MS',
+    'AI_OPENCODE_MODEL_CACHE_MS',
+    'AI_OPENCODE_WORKSPACE_DIR',
+    'AI_OPENCODE_PORT',
+    'OPENCODE_BIN',
+    'OPENCODE_BASE_URL',
+    'OPENCODE_PASSWORD',
+  ];
+
+  it.each(['backend', 'worker'])('%s forwards the OpenCode runtime and timeout variables', (svc) => {
+    // Compose forwards only named variables; without these a box's timeout
+    // override never reaches the adapter and slow free-model calls use the default.
+    const block = serviceBlock(raw, svc);
+    expect(OPENCODE_VARS.filter((key) => !block.includes(key))).toEqual([]);
+  });
+
+  it('keeps every OpenCode variable optional so the stack still starts unset', () => {
+    for (const svc of ['backend', 'worker']) {
+      const block = serviceBlock(raw, svc);
+      for (const key of OPENCODE_VARS) {
+        expect(block).toMatch(new RegExp(`${key}: \\$\\{${key}:-`));
+      }
+    }
+  });
+});
+
 describe('the redis service', () => {
   const { raw } = readCompose();
   const redis = serviceBlock(raw, 'redis');

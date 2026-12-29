@@ -36,7 +36,9 @@ const engineSettings = require('../engineSettings');
 
 function defaultTimeoutMs(env = process.env) {
   const n = parseInt(env.AI_OPENCODE_TIMEOUT_MS, 10);
-  return Number.isInteger(n) && n >= 1000 ? n : 90_000;
+  // Free OpenCode models can take ~200s on a production-sized workout prompt
+  // before finishing JSON; 90s aborted the call before any output.
+  return Number.isInteger(n) && n >= 1000 ? n : 300_000;
 }
 const DEFAULT_TIMEOUT_MS = defaultTimeoutMs();
 const CATALOG_TIMEOUT_MS = Math.max(1000, parseInt(process.env.AI_OPENCODE_CATALOG_TIMEOUT_MS, 10) || 20_000);

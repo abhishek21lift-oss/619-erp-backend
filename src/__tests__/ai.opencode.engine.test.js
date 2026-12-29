@@ -110,11 +110,11 @@ describe('model normalization and policy', () => {
     expect(_test.maxFallbacks('-1')).toBe(2);
   });
 
-  it('reads the OpenCode request timeout from env with a 90s default', () => {
-    expect(_test.defaultTimeoutMs({})).toBe(90000);
+  it('reads the OpenCode request timeout from env with a 300s default', () => {
+    expect(_test.defaultTimeoutMs({})).toBe(300000);
     expect(_test.defaultTimeoutMs({ AI_OPENCODE_TIMEOUT_MS: '240000' })).toBe(240000);
-    expect(_test.defaultTimeoutMs({ AI_OPENCODE_TIMEOUT_MS: 'abc' })).toBe(90000);
-    expect(_test.defaultTimeoutMs({ AI_OPENCODE_TIMEOUT_MS: '50' })).toBe(90000);
+    expect(_test.defaultTimeoutMs({ AI_OPENCODE_TIMEOUT_MS: 'abc' })).toBe(300000);
+    expect(_test.defaultTimeoutMs({ AI_OPENCODE_TIMEOUT_MS: '50' })).toBe(300000);
   });
 });
 
