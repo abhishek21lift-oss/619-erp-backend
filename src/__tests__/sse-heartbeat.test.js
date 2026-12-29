@@ -31,6 +31,17 @@ describe('sse-heartbeat', () => {
     stop();
   });
 
+  it('flushes the compressed response so the ping actually reaches the socket', () => {
+    const res = makeRes({ flush: jest.fn() });
+    const stop = startSseHeartbeat(res, 15000);
+
+    jest.advanceTimersByTime(15000);
+    expect(res.write).toHaveBeenCalledWith(': ping\n\n');
+    expect(res.flush).toHaveBeenCalledTimes(1);
+
+    stop();
+  });
+
   it('stop() clears the timer and stops further writes', () => {
     const res = makeRes();
     const stop = startSseHeartbeat(res, 15000);

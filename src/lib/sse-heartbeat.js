@@ -14,6 +14,9 @@ function startSseHeartbeat(res, intervalMs = 15000) {
     if (res.writableEnded || res.destroyed) return clearInterval(timer);
     try {
       res.write(': ping\n\n');
+      // compression() buffers small chunks inside zlib; without flushing, the
+      // ping never reaches the socket and the proxy's idle timeout still fires.
+      res.flush?.();
     } catch {
       clearInterval(timer);
     }
