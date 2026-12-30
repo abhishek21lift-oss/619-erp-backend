@@ -80,8 +80,15 @@ describe('deploy verification script', () => {
     return runScript([SHA, tmp, 'backend', url, marker]);
   }
 
+  const goodHealth = (overrides = {}) => JSON.stringify({
+    status: 'ok',
+    release: { sha: SHA },
+    rls: { posture: 'strict', enforced: true, findings: [] },
+    ...overrides,
+  });
+
   it('accepts the compact JSON that res.json() actually emits', async () => {
-    const r = await verifyAgainst(JSON.stringify({ status: 'ok', release: { sha: SHA } }));
+    const r = await verifyAgainst(goodHealth());
     expect(r.stdout).toContain('deploy verified');
     expect(r.code).toBe(0);
   });
@@ -89,14 +96,42 @@ describe('deploy verification script', () => {
   it('accepts a pretty-printed payload too', async () => {
     // The original pattern required exactly `"sha":"..."`. Reformatting the
     // health response would have broken the deploy gate, for no other reason.
-    const r = await verifyAgainst(JSON.stringify({ status: 'ok', release: { sha: SHA } }, null, 2));
+    const r = await verifyAgainst(JSON.stringify(JSON.parse(goodHealth()), null, 2));
     expect(r.stdout).toContain('deploy verified');
     expect(r.code).toBe(0);
   });
 
   it('advances the marker only on success', async () => {
-    await verifyAgainst(JSON.stringify({ release: { sha: SHA } }));
+    await verifyAgainst(goodHealth());
     expect(fs.readFileSync(marker, 'utf8').trim()).toBe(SHA);
+    expect(fs.existsSync(`${marker}.new`)).toBe(false);
+  });
+
+  it('fails when the right commit is serving but RLS is not enforced', async () => {
+    const r = await verifyAgainst(JSON.stringify({
+      release: { sha: SHA },
+      rls: { posture: 'on', enforced: false, findings: ['tenant_connection_bypasses_rls'] },
+    }));
+    expect(r.code).toBe(1);
+    expect(r.stdout).toContain('::error::deploy verification failed');
+    expect(r.stdout).toContain('RLS gate');
+    expect(fs.existsSync(`${marker}.new`)).toBe(false);
+  });
+
+  it('fails when the health payload has no RLS posture at all', async () => {
+    const r = await verifyAgainst(JSON.stringify({ status: 'ok', release: { sha: SHA } }));
+    expect(r.code).toBe(1);
+    expect(r.stdout).toContain('missing');
+    expect(fs.existsSync(`${marker}.new`)).toBe(false);
+  });
+
+  it('fails when RLS is enforced but not in strict posture', async () => {
+    const r = await verifyAgainst(JSON.stringify({
+      release: { sha: SHA },
+      rls: { posture: 'on', enforced: true, findings: [] },
+    }));
+    expect(r.code).toBe(1);
+    expect(r.stdout).toContain('not_strict');
     expect(fs.existsSync(`${marker}.new`)).toBe(false);
   });
 
@@ -134,7 +169,10 @@ describe('deploy verification script', () => {
     server = await serve((req, res) => {
       asked += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ release: { sha: asked === 1 ? OTHER_SHA : SHA } }));
+      res.end(JSON.stringify({
+        release: { sha: asked === 1 ? OTHER_SHA : SHA },
+        rls: { posture: 'strict', enforced: true, findings: [] },
+      }));
     });
     const url = `http://127.0.0.1:${server.address().port}/api/health`;
     const r = await runScript([SHA, tmp, 'backend', url, marker], { VERIFY_ATTEMPTS: '5' });
