@@ -9,6 +9,7 @@
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const pool = require('../db/pool');
+const { signingKey } = require('./sessionKeys');
 
 const isSecure = process.env.NODE_ENV !== 'development';
 
@@ -111,7 +112,9 @@ function clearPortalCookies(res, portal, { legacy = false } = {}) {
 function signAccessToken(userId, tokenVersion, audience) {
   const payload = { id: userId, token_version: tokenVersion };
   if (audience) payload.aud = audience;
-  return jwt.sign(payload, process.env.JWT_SECRET, {
+  const { key, algorithm } = signingKey();
+  return jwt.sign(payload, key, {
+    algorithm,
     expiresIn: process.env.JWT_EXPIRES_IN || '15m',
   });
 }

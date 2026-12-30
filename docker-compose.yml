@@ -113,6 +113,10 @@ services:
       SUPER_ADMIN_REQUIRE_MFA: ${SUPER_ADMIN_REQUIRE_MFA:-on}
       PLATFORM_SESSION_ENFORCE: ${PLATFORM_SESSION_ENFORCE:-on}
       JWT_SECRET: ${JWT_SECRET}
+      # RS256 session-token pair (optional; without it tokens fall back to
+      # HS256 with JWT_SECRET). Blank defaults keep existing boxes starting.
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
       FRONTEND_URL: ${FRONTEND_URL}
       # Number of proxies in front of Express. Leave it unset and req.ip is the
       # frontend container's private address: the per-IP login limiter becomes

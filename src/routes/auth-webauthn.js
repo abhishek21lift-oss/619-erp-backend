@@ -21,6 +21,7 @@ const {
 } = require('../lib/authSession');
 const rateLimit = require('express-rate-limit');
 const { makeStore } = require('../lib/rateLimitStore');
+const { signingKey } = require('../lib/sessionKeys');
 
 const router = express.Router();
 
@@ -809,10 +810,11 @@ router.post('/action/verify', auth, withConfigCheck(async (req, res, next) => {
       [verification.authenticationInfo.newCounter, credentialId]
     );
 
+    const { key, algorithm } = signingKey();
     const actionToken = jwt.sign(
       { id: user.id, purpose: 'webauthn_action' },
-      process.env.JWT_SECRET,
-      { expiresIn: '5m' }
+      key,
+      { algorithm, expiresIn: '5m' }
     );
 
     res.json({ actionToken });
