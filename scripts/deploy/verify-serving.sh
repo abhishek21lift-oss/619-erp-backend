@@ -35,22 +35,50 @@ INTERVAL="${VERIFY_INTERVAL:-5}"
 # nothing else — any future pretty-printing of the health payload would have
 # turned this check into one that always failed, and a deploy gate that fails
 # for a formatting change is a deploy gate people learn to bypass.
-serving_sha() {
-  local body
-  body="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
-  printf '%s' "$body" \
+serving_sha_of() {
+  printf '%s' "$1" \
     | sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{7,40\}\)".*/\1/p' \
     | head -1
 }
 
-echo "verifying: expecting $EXPECTED_SHA at $HEALTH_URL"
+# RLS gate: the deploy is only good if the running process proves database
+# tenant isolation is strictly enforced. Without this, an operator can flip
+# TENANT_RLS_ENFORCE off strict (or point DATABASE_URL back at an owner role)
+# and the deploy still goes green while every policy is inert.
+#
+# Reads GET /api/health → .rls { posture, enforced }. Whitespace stripped first
+# so a pretty-printed payload matches the compact one, same as the sha check.
+rls_state_of() {
+  local compact obj
+  compact="$(printf '%s' "$1" | tr -d '[:space:]')"
+  obj="$(printf '%s' "$compact" \
+    | sed -n 's/.*"rls":{\([^}]*\)}.*/\1/p' \
+    | head -1)"
+  if [ -z "$obj" ]; then
+    echo "missing"
+    return
+  fi
+  case "$obj" in
+    *'"enforced":true'*) ;;
+    *) echo "not_enforced"; return ;;
+  esac
+  case "$obj" in
+    *'"posture":"strict"'*) echo "ok" ;;
+    *) echo "not_strict" ;;
+  esac
+}
+
+echo "verifying: expecting $EXPECTED_SHA with strict RLS at $HEALTH_URL"
 
 SERVING=""
+RLS=""
 attempt=0
 while [ "$attempt" -lt "$ATTEMPTS" ]; do
   attempt=$((attempt + 1))
-  SERVING="$(serving_sha)"
-  if [ -n "$SERVING" ] && [ "$SERVING" = "$EXPECTED_SHA" ]; then
+  BODY="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
+  SERVING="$(serving_sha_of "$BODY")"
+  RLS="$(rls_state_of "$BODY")"
+  if [ -n "$SERVING" ] && [ "$SERVING" = "$EXPECTED_SHA" ] && [ "$RLS" = "ok" ]; then
     break
   fi
   sleep "$INTERVAL"
@@ -65,6 +93,13 @@ if [ "$SERVING" != "$EXPECTED_SHA" ]; then
   exit 1
 fi
 
-echo "deploy verified: ${SERVICE} is serving ${SERVING} (after ${attempt} attempt(s))"
+if [ "$RLS" != "ok" ]; then
+  echo "::error::deploy verification failed after ${attempt} attempts — ${SERVICE} serves ${SERVING} but the RLS gate is '${RLS}' (expected enforced:true, posture:strict; see GET /api/health .rls)"
+  ( cd "$COMPOSE_DIR" && docker compose logs --tail 60 "$SERVICE" ) || true
+  rm -f "${MARKER}.new"
+  exit 1
+fi
+
+echo "deploy verified: ${SERVICE} is serving ${SERVING} with strict RLS (after ${attempt} attempt(s))"
 mv "${MARKER}.new" "$MARKER"
 ( cd "$COMPOSE_DIR" && docker image prune -f ) || true
