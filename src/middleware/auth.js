@@ -1,5 +1,5 @@
 // src/middleware/auth.js
-const jwt = require('jsonwebtoken');
+const { verifySessionToken } = require('../lib/sessionKeys');
 const pool = require('../db/pool');
 const { computeAccess } = require('../lib/subscription');
 const { resolveOrgId } = require('./tenant');
@@ -100,10 +100,9 @@ async function auth(req, res, next) {
   }
 
   try {
-    // Explicit allowlist: this session verifier accepts the algorithm the auth
-    // routes mint with and nothing else, rather than trusting the key type to
-    // narrow it.
-    const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+    // Explicit allowlist inside verifySessionToken: RS256 when a key pair is
+    // configured, legacy HS256 only while no RSA key is present.
+    const decoded = verifySessionToken(token);
 
     // Only a session token is a session. The same secret also signs short-lived
     // single-purpose tokens (the WebAuthn step-up action token carries `id` and

@@ -19,6 +19,7 @@ const {
   IMPERSONATION_TTL, audit, jwt, pool,
 } = require('./shared');
 const { AUD_TENANT } = require('../../../middleware/platformAuth');
+const { signingKey } = require('../../../lib/sessionKeys');
 
 const REASON_MIN = 3;
 const REASON_MAX = 500;
@@ -150,6 +151,7 @@ router.post('/organizations/:id/impersonate', async (req, res, next) => {
     // by the control plane (requirePlatformOwner rejects any request carrying
     // `imp`). Neither token can do both jobs, so every crossing between the
     // planes goes through this handler — which writes the audit row below.
+    const { key, algorithm } = signingKey();
     const token = jwt.sign(
       {
         id: target.id,
@@ -165,8 +167,8 @@ router.post('/organizations/:id/impersonate', async (req, res, next) => {
           rsn: reason.slice(0, 120),
         },
       },
-      process.env.JWT_SECRET,
-      { expiresIn: IMPERSONATION_TTL }
+      key,
+      { algorithm, expiresIn: IMPERSONATION_TTL }
     );
 
     await audit(req, 'user_impersonated', 'user', target.id, {

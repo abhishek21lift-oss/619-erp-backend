@@ -27,6 +27,21 @@ if (process.env.JWT_SECRET.length < 32) {
   process.exit(1);
 }
 
+// RS256 key pair for session tokens. Optional for now (HS256 with JWT_SECRET
+// stays the fallback), but a key that IS set and unreadable must fail at boot
+// rather than turning every login into a 500.
+const jwtKeyProblem = require('./lib/sessionKeys').keyProblem();
+if (jwtKeyProblem) {
+  logger.fatal({ problem: jwtKeyProblem }, 'JWT_PRIVATE_KEY / JWT_PUBLIC_KEY are set but unusable — refusing to start');
+  process.exit(1);
+}
+if (isProd && !process.env.JWT_PRIVATE_KEY) {
+  logger.warn(
+    'JWT_PRIVATE_KEY is not set — session tokens are HS256, so the frontend needs JWT_SECRET. '
+    + 'Configure a JWT_PRIVATE_KEY/JWT_PUBLIC_KEY pair to keep the signing secret off the frontend.'
+  );
+}
+
 // Warn about missing recommended (non-fatal) vars so ops teams notice early.
 // SUPABASE_URL / SUPABASE_SERVICE_KEY were removed from this list: no code
 // path reads either one (the app reaches Postgres solely via DATABASE_URL +
