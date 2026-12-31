@@ -109,17 +109,29 @@ async function boundedCleanup(fn, ms = 1500) {
   }
 }
 
-function resolveBinary(env = process.env) {
-  if (env.OPENCODE_BIN) {
-    try { fs.accessSync(env.OPENCODE_BIN, fs.constants.X_OK); return env.OPENCODE_BIN; } catch { return null; }
-  }
-  const dirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    const candidate = path.join(dir, 'opencode');
+function firstExecutable(candidates) {
+  for (const candidate of candidates) {
     try { fs.accessSync(candidate, fs.constants.X_OK); return candidate; } catch { /* next */ }
   }
-  const fallback = path.join(os.homedir(), '.opencode', 'bin', 'opencode');
-  try { fs.accessSync(fallback, fs.constants.X_OK); return fallback; } catch { return null; }
+  return null;
+}
+
+function resolveBinary(env = process.env) {
+  const dirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
+  const configured = String(env.OPENCODE_BIN || '').trim();
+  if (configured) {
+    const isPath = configured.includes('/') || configured.includes(path.sep);
+    const found = firstExecutable(isPath
+      ? [configured]
+      : dirs.map((dir) => path.join(dir, configured)));
+    if (found) return found;
+    // A stale or host-specific override must not hide the managed runtime.
+  }
+  return firstExecutable([
+    ...dirs.map((dir) => path.join(dir, 'opencode')),
+    path.join(env.HOME || os.homedir(), '.opencode', 'bin', 'opencode'),
+    '/usr/local/bin/opencode',
+  ]);
 }
 
 function externalConfig(env = process.env) {
@@ -154,6 +166,9 @@ function configurationProblem(env = process.env) {
   const ext = externalConfig(env);
   if (ext.set) return ext.configured ? null : ext.problem;
   if (resolveBinary(env)) return null;
+  if (String(env.OPENCODE_BIN || '').trim()) {
+    return 'OpenCode runtime is not configured: the opencode binary was not found (OPENCODE_BIN is not executable). Install opencode or set OPENCODE_BIN / OPENCODE_BASE_URL.';
+  }
   return 'OpenCode runtime is not configured: the opencode binary was not found. Install opencode or set OPENCODE_BIN / OPENCODE_BASE_URL.';
 }
 

@@ -144,6 +144,31 @@ describe('configuration status', () => {
     expect(opencode.isConfigured()).toBe(false);
     expect(opencode.configurationProblem()).toMatch(/http/);
   });
+
+  it('falls back to PATH when OPENCODE_BIN is stale or a bare command name', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mps-oc-bin-'));
+    const binDir = path.join(root, 'bin');
+    fs.mkdirSync(binDir);
+    const bin = path.join(binDir, 'opencode');
+    fs.writeFileSync(bin, '#!/bin/sh\nexit 0\n');
+    fs.chmodSync(bin, 0o755);
+    try {
+      expect(opencode.configurationProblem({ OPENCODE_BIN: path.join(root, 'missing'), PATH: binDir })).toBeNull();
+      expect(opencode.configurationProblem({ OPENCODE_BIN: 'opencode', PATH: binDir })).toBeNull();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('names a bad OPENCODE_BIN when no binary can be found', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mps-oc-empty-'));
+    try {
+      expect(opencode.configurationProblem({ OPENCODE_BIN: path.join(root, 'missing'), PATH: '', HOME: root }))
+        .toMatch(/OPENCODE_BIN is not executable/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('managed runtime lifecycle against a local fake server', () => {
